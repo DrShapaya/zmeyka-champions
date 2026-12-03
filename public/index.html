@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a111c">
+  <meta name="description" content="Локальная панель миссии Обрика с картой, допуском и телеметрией.">
+  <title>«Змейка» · Мониторинг миссии</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <a class="brand" href="/" aria-label="«Змейка», главная"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>ЗМЕЙКА</a>
+      <nav class="section-nav" aria-label="Разделы панели">
+        <a href="#overview">Обзор</a><a href="#fleet-section">Аппараты</a><a href="#activity">Журнал</a><a href="#vision-lab">Проверка камеры</a>
+      </nav>
+      <div class="modes" role="group" aria-label="Режим работы">
+        <button type="button" id="demo-mode" aria-pressed="true">Симуляция</button>
+        <button type="button" id="live-mode" aria-pressed="false">Стенд</button>
+      </div>
+    </div>
+  </header>
+  <main id="overview">
+    <section class="intro" aria-labelledby="page-title">
+      <div><h1 id="page-title">Мониторинг миссии</h1><p id="mode-note" class="muted">Учебный полигон · лидер №31</p></div>
+      <div class="intro-actions">
+        <a class="doc-link" href="https://steps.2035.university/files/1696" target="_blank" rel="noopener noreferrer">Регламент</a>
+        <a class="doc-link" href="http://192.168.1.31/render/safety.md" target="_blank" rel="noopener noreferrer">Правила ТБ</a>
+        <button type="button" class="tool-button" id="refresh" hidden>Обновить</button>
+        <button type="button" class="tool-button" id="judge-view" aria-pressed="false" hidden>Экран эксперта</button>
+      </div>
+    </section>
+
+    <section class="summary" aria-label="Сводка миссии">
+      <div class="metric"><span class="metric-icon cyan" aria-hidden="true">⌖</span><div><p>Аппараты</p><strong id="metric-fleet">01</strong><small id="metric-fleet-note">в симуляции</small></div></div>
+      <div class="metric"><span class="metric-icon mint" aria-hidden="true">⌁</span><div><p>Связь</p><strong id="metric-link">—</strong><small id="metric-link-note">проверка обмена</small></div></div>
+      <div class="metric"><span class="metric-icon violet" aria-hidden="true">□</span><div><p>Ящики</p><strong id="metric-vision">00</strong><small>обнаружено</small></div></div>
+      <div class="metric"><span class="metric-icon amber" aria-hidden="true">◷</span><div><p>Миссия</p><strong id="metric-mission">00:00</strong><small id="metric-mission-note">таймер симуляции</small></div></div>
+    </section>
+
+    <div class="layout">
+      <div class="primary">
+        <section class="card map-card" aria-labelledby="map-title">
+          <div class="card-head"><div><h2 id="map-title">Карта полигона</h2><p id="map-caption" class="muted">Локальные координаты · метры</p></div><span class="tag mode-tag" id="map-tag"><i></i><span id="map-label">Симуляция</span></span></div>
+          <div class="map">
+            <canvas id="map" aria-label="Карта позиций дронов"></canvas>
+            <div class="map-orientation" aria-hidden="true"><span>+Y</span><span>↑</span></div>
+            <div class="map-tools" role="group" aria-label="Масштаб карты">
+              <button type="button" id="zoom-in" aria-label="Приблизить" title="Приблизить">+</button>
+              <button type="button" id="zoom-out" aria-label="Отдалить" title="Отдалить">−</button>
+              <button type="button" id="zoom-reset" aria-label="Сбросить масштаб" title="Сбросить масштаб">⌖</button>
+            </div>
+            <div class="map-empty" id="map-empty" hidden>Нет актуальных координат с борта</div>
+            <div class="map-scale" id="map-scale" aria-hidden="true">1 м</div>
+          </div>
+          <div class="map-footer"><span><i class="legend-drone"></i> Дрон</span><span id="route-legend"><i class="legend-route"></i> Маршрут</span><span><i class="legend-box"></i> Ящик</span><span id="map-source">План XY</span></div>
+        </section>
+        <section class="card" id="fleet-section" aria-labelledby="fleet-title">
+          <div class="card-head"><div><h2 id="fleet-title">Аппараты</h2><p id="fleet-note" class="muted">Телеметрия учебного сценария</p></div><span class="tag" id="fleet-count">1</span></div>
+          <div class="fleet" id="fleet"></div>
+        </section>
+        <section class="card" id="activity" aria-labelledby="activity-title">
+          <div class="card-head"><div><h2 id="activity-title">Журнал работы</h2><p class="muted">События текущего режима</p></div><button class="tool-button" id="export-evidence" type="button">Скачать отчёт</button></div>
+          <ol class="events" id="events" aria-live="polite"></ol>
+        </section>
+      </div>
+      <aside class="secondary" aria-label="Контроль миссии">
+        <section class="card rehearsal" id="rehearsal" aria-labelledby="rehearsal-title">
+          <div class="card-head"><div><h2 id="rehearsal-title">Репетиция выступления</h2><p class="muted">Локальная модель · показ за 38 с</p></div></div>
+          <div class="rehearsal-body">
+            <label for="scenario">Состав группы</label>
+            <select id="scenario">
+              <option value="1" selected>Один лидер</option>
+              <option value="2">Лидер и ведомый</option>
+              <option value="3">Лидер и два ведомых</option>
+            </select>
+            <label for="marker-demo">Стартовый маркер для репетиции</label>
+            <select id="marker-demo">
+              <option value="0">ID 0 · Квадрат</option>
+              <option value="42">ID 42 · Прямоугольник</option>
+              <option value="48">ID 48 · Трапеция</option>
+              <option value="6">ID 6 · Ромб</option>
+            </select>
+            <label><input id="fail-demo" type="checkbox" disabled> Смоделировать потерю подтверждения ведомого</label>
+            <p id="phase" class="muted">Ожидание запуска</p>
+            <a class="muted" href="https://edu.sverk.tech/task-bank/zmeyka" target="_blank" rel="noopener noreferrer">Официальное задание в симуляторе</a>
+          </div>
+        </section>
+        <section class="card" id="monitor" aria-labelledby="monitor-title" hidden>
+          <div class="card-head"><div><h2 id="monitor-title">Ход миссии</h2><p id="monitor-note" class="muted">Ожидаем данные от борта</p></div></div>
+          <dl class="mission-facts">
+            <div><dt>Этап</dt><dd id="monitor-phase">—</dd></div>
+            <div><dt>ArUco и фигура</dt><dd id="monitor-marker">—</dd></div>
+            <div><dt>Порядок цепочки</dt><dd id="monitor-chain">—</dd></div>
+            <div><dt>Дистанции ESP-NOW</dt><dd id="monitor-distances">—</dd></div>
+          </dl>
+        </section>
+        <section class="card" id="check-section" aria-labelledby="check-title">
+          <div class="card-head"><div><h2 id="check-title">ТБ и наземные проверки</h2><p id="check-note" class="muted">Техника безопасности и 4 проверки на земле</p></div><span class="tag count-tag" id="progress">0 / 5</span></div>
+          <div class="progress-track" aria-hidden="true"><span id="progress-fill"></span></div>
+          <fieldset id="checks" class="checks" aria-label="Проверки допуска">
+            <label><input id="safety" type="checkbox" data-label="Техника безопасности"><span><strong>Техника безопасности</strong><small>Эксперт подтвердил сдачу ТБ.</small></span></label>
+            <label><input id="coordinates" type="checkbox" data-label="Координаты по меткам"><span><strong>Координаты по меткам</strong><small>Проверено определение координат по ArUco.</small></span></label>
+            <label><input id="vision" type="checkbox" data-label="Распознавание ящиков"><span><strong>Распознавание ящиков</strong><small>Обнаружены два контрольных ящика.</small></span></label>
+            <label><input id="peers" type="checkbox" data-label="Обмен между дронами"><span><strong>Обмен между дронами</strong><small>Проверен обмен в обе стороны.</small></span></label>
+            <label><input id="web" type="checkbox" data-label="Веб-интерфейс"><span><strong>Веб-интерфейс</strong><small>Показаны состояния аппаратов и карта.</small></span></label>
+          </fieldset>
+          <div class="mission-controls">
+            <button type="button" class="launch" id="launch" disabled>Запустить симуляцию</button>
+            <button type="button" class="stop" id="stop" hidden>Остановить симуляцию</button>
+            <p class="muted control-message" id="mission-status" aria-live="polite"></p>
+          </div>
+        </section>
+        <section class="card recognition" aria-labelledby="vision-title">
+          <div class="card-head"><div><h2 id="vision-title">Распознавание</h2><p id="vision-note" class="muted">Два ящика в учебном сценарии</p></div><span class="tag violet-tag" id="vision-count">0</span></div>
+          <div id="detections" class="detections" aria-live="polite"></div>
+        </section>
+      </aside>
+    </div>
+    <section class="card vision-lab" id="vision-lab" aria-labelledby="lab-title">
+      <div class="card-head"><div><h2 id="lab-title">Проверка камеры</h2><p class="muted">Поиск ящиков по цветовым образцам</p></div></div>
+      <div class="vision-content">
+        <div class="preview-frame">
+          <canvas id="vision-frame" aria-label="Кадр со схемой результатов поиска" hidden></canvas>
+          <p id="vision-placeholder" class="muted">Загрузите кадр или сделайте снимок с борта.</p>
+        </div>
+        <div class="vision-controls">
+          <p id="ground-vision" class="muted" hidden></p>
+          <label for="vision-file">Файл изображения</label>
+          <input type="file" id="vision-file" accept="image/*">
+          <label for="vision-drone">Камера дрона</label>
+          <div class="camera-controls"><select id="vision-drone" disabled><option>Нет данных стенда</option></select><button id="vision-snapshot" type="button" class="tool-button" disabled>Снимок</button></div>
+          <div class="vision-colors">
+            <label>Цвет А <input type="color" id="vision-a" value="#eb3831"></label>
+            <label>Цвет Б <input type="color" id="vision-b" value="#22b63b"></label>
+            <label>Проба с кадра <select id="vision-sample"><option value="a">Цвет А</option><option value="b">Цвет Б</option></select></label>
+          </div>
+          <button type="button" class="tool-button" id="vision-clear" disabled>Сбросить кадр</button>
+          <p class="muted" id="vision-source"></p>
+          <p class="muted" id="vision-result" aria-live="polite">Выберите цвет вручную или нажмите на ящик в загруженном кадре.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

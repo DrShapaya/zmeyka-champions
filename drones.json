@@ -1,0 +1,3 @@
+[
+  { "id": "obrik-31", "name": "Обрик 31", "host": "192.168.1.31", "role": "Лидер", "expectedSwarmNetworkId": 44, "monitorPort": 8092 }
+]
