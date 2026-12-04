@@ -1,3 +1,3 @@
 [
-  { "id": "obrik-31", "name": "Обрик 31", "host": "192.168.1.31", "role": "Лидер", "expectedSwarmNetworkId": 44, "monitorPort": 8092 }
+  { "id": "obrik-31", "boardId": 31, "name": "Обрик 31", "host": "192.168.1.31", "role": "Лидер", "expectedSwarmNetworkId": 44, "monitorPort": 8092, "groundVisionPort": 18092 }
 ]

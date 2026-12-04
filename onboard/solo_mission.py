@@ -3,9 +3,11 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import signal
 import time
 import uuid
 
@@ -47,24 +49,50 @@ def validate(raw):
             raise ValueError("Маршрут должен проходить только через соседние узлы")
         return points
 
+    marker_figures = FIGURES
+    expected_marker = raw.get("expectedStartMarker")
+    if expected_marker is not None:
+        marker_figures = {0: "Квадрат", 3: "Прямоугольник", 12: "Трапеция", 15: "Ромб"}
+        if type(expected_marker) is not int or expected_marker not in marker_figures:
+            raise ValueError("Ожидается стартовая угловая метка 0, 3, 12 или 15")
+    navigation_frame = raw.get("navigationFrame", "map")
+    if navigation_frame not in ("map", "aruco_map"):
+        raise ValueError("Система координат должна быть map или aruco_map")
     plans = []
     for spec in raw["starts"]:
         search = route(spec["search"])
         if len(search) < 2:
             raise ValueError("Нужен хотя бы один поисковый перелёт")
+        complete_loop = spec.get("completeLoop", False)
+        if type(complete_loop) is not bool or complete_loop and (
+            len(search) < 4 or search[0] != search[-1] or len(set(search[:-1])) != len(search) - 1
+        ):
+            raise ValueError("Один круг должен замыкаться в стартовом узле без повторного обхода точек")
         figures = {}
         for marker, nodes in spec.get("figures", {}).items():
             path = route(nodes)
-            if int(marker) not in FIGURES or len(path) < 4 or path[0] != search[0] or path[-1] != search[0]:
+            if int(marker) not in marker_figures or len(path) < 4 or path[0] != search[0] or path[-1] != search[0]:
                 raise ValueError("Фигура должна замыкаться в стартовом узле")
             figures[int(marker)] = path
-        plans.append({"search": search, "figures": figures})
+        plans.append({"search": search, "figures": figures, "completeLoop": complete_loop})
     if not plans or len({plan["search"][0] for plan in plans}) != len(plans):
         raise ValueError("Нужны уникальные стартовые точки")
-    samples = [color_sample(value) for value in raw["colors"]]
-    if len(samples) != 2 or samples[0][0] == samples[1][0]:
+    square_boxes = raw.get("squareBoxes", False)
+    if type(square_boxes) is not bool:
+        raise ValueError("squareBoxes должен быть логическим значением")
+    samples = [] if square_boxes else [color_sample(value) for value in raw["colors"]]
+    if not square_boxes and (len(samples) != 2 or samples[0][0] == samples[1][0]):
         raise ValueError("Нужны два цветовых образца с разными именами")
+    hold_yaw = raw.get("holdYaw", False)
+    if type(hold_yaw) is not bool:
+        raise ValueError("holdYaw должен быть логическим значением")
     grid_step = number("step", 0.2, 2.0)
+    speed = number("speed", 0.15, 0.8)
+    seconds = number("seconds", 30, 180)
+    move_timeout = max(4.0, math.sqrt(2) * grid_step / speed + 3.0)
+    for plan in plans:
+        if plan["completeLoop"] and seconds < len(plan["search"]) * (move_timeout + 2.2) + 25.0:
+            raise ValueError("Бюджет времени не позволяет пройти полный круг и сесть")
     drone_id = raw["droneId"]
     if not isinstance(drone_id, str) or not drone_id:
         raise ValueError("Нужен идентификатор аппарата для SDK")
@@ -80,16 +108,42 @@ def validate(raw):
         "origin": origin, "size": size, "plans": plans, "step": grid_step,
         "imageShape": (frame_height, frame_width, 3),
         "height": number("height", 0.3, 2.0),
-        "speed": number("speed", 0.15, 0.8),
+        "speed": speed,
         "yaw": number("yaw", -math.pi, math.pi),
-        "seconds": number("seconds", 30, 180),
+        "seconds": seconds,
         "droneId": drone_id, "dictionary": raw["dictionary"], "samples": samples,
         "pixelToGround": projection,
+        "navigationFrame": navigation_frame, "expectedStartMarker": expected_marker,
+        "markerFigures": marker_figures,
+        "squareBoxes": square_boxes, "holdYaw": hold_yaw,
     }
 
 
 def world(config, point):
     return tuple(origin + index * config["step"] for origin, index in zip(config["origin"], point))
+
+
+def mission_detector(config):
+    if not config["squareBoxes"]:
+        return build_detector(config["dictionary"], config["samples"])
+    import cv2
+    from vision.box_detector import BoxDetector, detect_all_aruco_markers
+
+    dictionary = config["dictionary"]
+    if not isinstance(dictionary, str) or not dictionary.startswith("DICT_") or not isinstance(getattr(cv2.aruco, dictionary, None), int):
+        raise ValueError(f"Неизвестный словарь ArUco: {dictionary}")
+    detector = BoxDetector()
+
+    def detect(image):
+        markers = detect_all_aruco_markers(image, [dictionary])
+        boxes = detector.detect(image, predetected_aruco=markers)
+        return {
+            "observedAt": datetime.now(timezone.utc).isoformat(),
+            "markers": [{"id": marker.marker_id} for marker in markers],
+            "boxes": [{"color": box.color, "pixelX": box.center_px[0], "pixelY": box.center_px[1]} for box in boxes],
+        }
+
+    return detect
 
 
 def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=time.sleep):
@@ -98,20 +152,30 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
              "chain": [31], "boxes": [], "boxObservations": [], "distances": []}
     publish(phase)
     tolerance = min(0.15, config["step"] / 4)
-    start = control.get_telemetry(frame_id="map")
+    navigation_frame = config["navigationFrame"]
+    marker_figures = config["markerFigures"]
+    expected_marker = config["expectedStartMarker"]
+    start = control.get_telemetry(frame_id=navigation_frame)
     if getattr(start, "armed", None) is not False or not all(
         math.isfinite(getattr(start, axis, math.nan)) for axis in ("x", "y", "z")
     ):
-        raise RuntimeError("Нужна конечная поза в map и разоружённый аппарат")
+        raise RuntimeError(f"Нужна корректная поза в {navigation_frame} и разоружённый аппарат")
     plan = min(config["plans"], key=lambda item: math.dist((start.x, start.y), world(config, item["search"][0])))
     takeoff_xy = world(config, plan["search"][0])
     if math.dist((start.x, start.y), takeoff_xy) > tolerance:
         raise RuntimeError("Аппарат не находится на настроенном стартовом узле")
     start_z = start.z
     z = start_z + config["height"]
-    drone_camera = dronesdk.camera
+    mission_yaw = getattr(start, "yaw", math.nan) if config["holdYaw"] else config["yaw"]
+    if not math.isfinite(mission_yaw):
+        raise RuntimeError("Начальный курс не подтверждён")
+    def read_image(timeout):
+        if hasattr(dronesdk, "image"):
+            return dronesdk.image.take_picture(timeout=timeout)
+        return dronesdk.camera.read_numpy(encoding="bgr8", timeout=timeout)
+
     # Validate that the camera is readable before issuing any flight command.
-    frame = drone_camera.read_numpy(encoding="bgr8", timeout=1.0)
+    frame = read_image(timeout=1.0)
     if frame is None or frame.shape != config["imageShape"]:
         raise RuntimeError("Камера должна вернуть BGR-кадр размера, указанного в frameSize")
 
@@ -123,14 +187,14 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
     landed = False
 
     def land():
-        result = control.land(timeout=10.0)
+        result = control.land()
         if result is False or getattr(result, "success", True) is False:
             raise RuntimeError("Контроллер отклонил посадку")
         deadline = clock() + 12.0
-        pose = control.get_telemetry(frame_id="map")
+        pose = control.get_telemetry(frame_id=navigation_frame)
         while getattr(pose, "armed", None) is True and clock() < deadline:
             sleep(0.2)
-            pose = control.get_telemetry(frame_id="map")
+            pose = control.get_telemetry(frame_id=navigation_frame)
         if getattr(pose, "armed", None) is not False or not math.isfinite(
             getattr(pose, "z", math.nan)
         ) or abs(pose.z - start_z) > 0.15:
@@ -146,12 +210,12 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
             raise TimeoutError("Исчерпан бюджет времени миссии")
         x, y = world(config, point)
         result = control.navigate_wait(
-            x=x, y=y, z=z, yaw=config["yaw"], speed=config["speed"],
-            frame_id="map", auto_arm=arm, tolerance=tolerance, timeout=min(move_timeout, remaining),
+            x=x, y=y, z=z, yaw=mission_yaw, speed=config["speed"],
+            frame_id=navigation_frame, auto_arm=arm, tolerance=tolerance, timeout=min(move_timeout, remaining),
         )
         if result is False or getattr(result, "success", True) is False:
             raise RuntimeError(f"Контроллер отклонил узел {point}")
-        pose = control.get_telemetry(frame_id="map")
+        pose = control.get_telemetry(frame_id=navigation_frame)
         if not all(math.isfinite(getattr(pose, axis, math.nan)) for axis in ("x", "y", "z")) or (
             math.dist((pose.x, pose.y, pose.z), (x, y, z)) > tolerance * 1.5
         ):
@@ -166,12 +230,12 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
             remaining = deadline - clock()
             if remaining <= 0.05:
                 break
-            image = drone_camera.read_numpy(encoding="bgr8", timeout=min(0.65, remaining))
+            image = read_image(timeout=min(0.65, remaining))
             if image is None or image.shape != config["imageShape"]:
                 continue
             valid += 1
             result = detect(image)
-            markers.update({item["id"] for item in result["markers"] if item["id"] in FIGURES})
+            markers.update({item["id"] for item in result["markers"] if item["id"] in marker_figures})
             by_color = {item["color"]: item for item in result["boxes"]}
             colors.update(by_color.keys())
             for name, item in by_color.items():
@@ -190,7 +254,7 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
             phase["boxObservations"].append(item)
             projection = config["pixelToGround"]
             yaw = getattr(pose, "yaw", math.nan)
-            if projection and math.isfinite(yaw) and abs(math.remainder(yaw - config["yaw"], math.tau)) < 0.10:
+            if projection and math.isfinite(yaw) and abs(math.remainder(yaw - mission_yaw, math.tau)) < 0.10:
                 pixel = (item["pixelX"], item["pixelY"], 1.0)
                 u, v, w = [sum(a * b for a, b in zip(row, pixel)) for row in projection]
                 if abs(w) > 1e-8:
@@ -206,33 +270,42 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
 
     attempted_arm = False
     try:
+        if expected_marker is not None:
+            markers, _ = observe(clock() + 2.2)
+            if markers != [expected_marker]:
+                raise RuntimeError(f"До взлёта не подтверждена стартовая метка {expected_marker}: {markers}")
         update("Взлёт")
         attempted_arm = True
         pose = move(visited[0], arm=True)
         update("Считывание ArUco")
         markers, hits = observe(min(end - return_reserve, clock() + 2.2))
-        if len(markers) != 1:
+        if len(markers) != 1 or (expected_marker is not None and markers != [expected_marker]):
             raise RuntimeError(f"Стартовая метка неоднозначна: {markers}")
         marker = markers[0]
         phase["markerId"] = marker
-        print(f"Стартовый ArUco: ID {marker} · {FIGURES[marker]}", flush=True)
+        print(f"Стартовый ArUco: ID {marker} · {marker_figures[marker]}", flush=True)
         update("Поиск ящиков")
         log_boxes(hits, pose)
-        for point in plan["search"][1:]:
+        for index, point in enumerate(plan["search"][1:], 1):
+            if plan["completeLoop"]:
+                remaining_nodes = len(plan["search"]) - index
+                if end - clock() < remaining_nodes * (move_timeout + 2.2) + return_reserve:
+                    raise TimeoutError("Не осталось времени на полный круг")
             # Keep enough time to retrace the verified nodes and start landing.
-            if end - clock() < (len(visited) + 1) * move_timeout + return_reserve + 2.2:
+            elif end - clock() < (len(visited) + 1) * move_timeout + return_reserve + 2.2:
                 break
             pose = move(point)
             visited.append(point)
             _, hits = observe(min(end - return_reserve, clock() + 2.2))
             log_boxes(hits, pose)
-            if len(phase["boxObservations"]) == 2:
+            if not plan["completeLoop"] and len(phase["boxObservations"]) == 2:
                 break
         if len(visited) == 1:
             raise RuntimeError("Бюджет времени не позволяет выполнить поисковый перелёт")
-        update("Возврат к старту")
-        for point in reversed(visited[:-1]):
-            move(point)
+        if not plan["completeLoop"]:
+            update("Возврат к старту")
+            for point in reversed(visited[:-1]):
+                move(point)
         figure = plan["figures"].get(marker, [])
         if figure and end - clock() >= (len(figure) - 1) * move_timeout + return_reserve:
             update("Выполнение фигуры")
@@ -258,14 +331,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("--flight", action="store_true", help="Разрешить полёт после допуска эксперта")
+    parser.add_argument("--profile-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--log", type=Path, help="Сохранить состояния миссии в отдельный JSONL")
     args = parser.parse_args()
     try:
-        raw = json.loads(args.config.read_text(encoding="utf-8"))
+        data = args.config.read_bytes()
+        if args.profile_sha256 is not None and sha256(data).hexdigest() != args.profile_sha256:
+            raise ValueError("Профиль изменился после проверки. Перезапустите бортовой мост.")
+        raw = json.loads(data.decode("utf-8"))
         if args.flight and raw.get("example", False):
             raise ValueError("Учебный пример предназначен для проверки конфигурации")
         config = validate(raw)
-        detect = build_detector(config["dictionary"], config["samples"])
+        detect = mission_detector(config)
     except (ValueError, KeyError, TypeError, OSError) as error:
         parser.error(str(error))
     for plan in config["plans"]:
@@ -275,6 +352,7 @@ def main():
         return
 
     from contextlib import ExitStack
+    from inspect import signature
     import threading
     import rclpy
     from rclpy.context import Context
@@ -310,8 +388,17 @@ def main():
                 log.write(json.dumps({"at": stamp, **state}, ensure_ascii=False, allow_nan=False) + "\n")
                 log.flush()
 
-        drone = sverk_interfaces.init(drone_id=config["droneId"])
+        if "Nodename" in signature(sverk_interfaces.init).parameters:
+            drone = sverk_interfaces.init(Nodename="team_solo_leader")
+        else:
+            drone = sverk_interfaces.init(drone_id=config["droneId"])
         stack.callback(drone.close)
+
+        def abort(_signum, _frame):
+            raise KeyboardInterrupt("Запрошено прерывание полёта")
+
+        previous_handler = signal.signal(signal.SIGINT, abort)
+        stack.callback(signal.signal, signal.SIGINT, previous_handler)
         try:
             run_mission(drone, config, detect, publish)
         finally:

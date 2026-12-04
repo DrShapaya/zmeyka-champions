@@ -1,9 +1,13 @@
 import copy
 import math
+import json
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -11,6 +15,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "onboard"))
 from ground_vision import build_detector  # noqa: E402
 from solo_mission import run_mission, validate  # noqa: E402
+from solo_web import SoloPanel  # noqa: E402
 
 
 FIELD = {
@@ -180,6 +185,43 @@ class SoloMissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "соседние"):
             validate(settings)
 
+    def test_closed_route_without_enough_time_fails_validation(self):
+        settings = copy.deepcopy(FIELD)
+        settings.update(step=2, speed=0.15, seconds=60)
+        settings["starts"] = [{"completeLoop": True, "search": [[0, 0], [1, 0], [1, 1], [0, 0]]}]
+        with self.assertRaisesRegex(ValueError, "полный круг"):
+            validate(settings)
+
+    def test_expected_start_marker_is_checked_before_arming(self):
+        settings = copy.deepcopy(FIELD)
+        settings.update(expectedStartMarker=0)
+        settings["starts"][0].pop("figures")
+        self.config = validate(settings)
+        drone = FakeDrone([frame(marker=True)] * 4)
+        with self.assertRaisesRegex(RuntimeError, "До взлёта"):
+            self.execute(drone)
+        self.assertEqual(drone.moves, [])
+        self.assertEqual(drone.landings, 0)
+
+    def test_closed_route_finishes_at_start_even_if_both_boxes_are_found_early(self):
+        settings = copy.deepcopy(FIELD)
+        settings.update(expectedStartMarker=0, holdYaw=True)
+        points = [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]
+        settings["starts"] = [{"completeLoop": True, "search": points}]
+        drone = FakeDrone([frame()] * 30)
+        drone.pose.yaw = 0.4
+        boxes = [{"color": color, "pixelX": 10, "pixelY": 20} for color in ("red", "yellow")]
+
+        def detect(_image):
+            return {"markers": [{"id": 0}], "boxes": boxes, "observedAt": "sample"}
+
+        result = run_mission(drone, validate(settings), detect, lambda state: None, clock=lambda: drone.now)
+        self.assertEqual([(move["x"], move["y"]) for move in drone.moves],
+                         [(x * settings["step"], y * settings["step"]) for x, y in points])
+        self.assertTrue(all(move["yaw"] == 0.4 for move in drone.moves))
+        self.assertEqual(len(result["boxObservations"]), 2)
+        self.assertEqual(drone.landings, 1)
+
     def test_early_return_keeps_time_for_landing(self):
         self.config["seconds"] = 44
         drone = FakeDrone([frame()] + [frame(marker=True)] * 3 + [frame()] * 9, simulated_move_time=4)
@@ -187,6 +229,39 @@ class SoloMissionTests(unittest.TestCase):
         self.assertEqual(len(drone.moves), 3)  # takeoff, first node, back to pad
         self.assertEqual(drone.landings, 1)
         self.assertEqual(log[-1]["phase"], "Посадка подтверждена · объекты 0/2")
+
+
+class SoloPanelTests(unittest.TestCase):
+    def test_bridge_checks_profile_and_live_telemetry_before_start(self):
+        settings = copy.deepcopy(FIELD)
+        settings.update(expectedStartMarker=0)
+        settings["starts"][0].pop("figures")
+        with tempfile.TemporaryDirectory() as folder:
+            profile = Path(folder) / "route.json"
+            profile.write_text(json.dumps(settings), encoding="utf-8")
+            panel = SoloPanel(profile)
+            self.assertEqual(panel.start()[1], 409)
+            for key, value in {
+                "disarmed": True, "checks_pass": True, "battery": .7,
+                "local_valid": True, "pose": ("map", 0, 0), "marker": 0,
+            }.items():
+                panel.observe(key, value)
+            self.assertEqual(panel.status()["state"], "ready")
+            panel.observe("marker", 1)
+            self.assertEqual(panel.start()[1], 409)
+            panel.observe("marker", 0)
+            with patch("solo_web.subprocess.Popen") as launch, patch("solo_web.Path.open"):
+                launch.return_value.poll.return_value = None
+                self.assertEqual(panel.start()[1], 202)
+                self.assertEqual(panel.start()[1], 409)
+                self.assertEqual(panel.stop()[1], 202)
+                self.assertEqual(panel.stop()[1], 202)
+                launch.return_value.send_signal.assert_called_once()
+            command = launch.call_args.args[0]
+            profile.write_text(json.dumps({**settings, "height": 1.8}), encoding="utf-8")
+            result = subprocess.run([sys.executable, command[2], str(profile),
+                                     "--profile-sha256", command[-1]], capture_output=True)
+            self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

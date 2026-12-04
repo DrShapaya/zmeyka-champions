@@ -4,17 +4,22 @@ import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 
 const rosterPath = process.env.DRONES_CONFIG ? resolve(process.env.DRONES_CONFIG) : new URL('./drones.json', import.meta.url);
+const port = Number(process.env.PORT ?? 4173);
 const drones = JSON.parse(await readFile(rosterPath, 'utf8'));
 if (!Array.isArray(drones) || !drones.length) throw new Error('В списке должен быть хотя бы один аппарат.');
 const droneIds = new Set();
+const boardIds = new Set();
 for (const drone of drones) {
   if (!drone || typeof drone.id !== 'string' || !/^[a-z0-9-]+$/.test(drone.id) || droneIds.has(drone.id) ||
     typeof drone.name !== 'string' || !drone.name || isIP(drone.host) !== 4 ||
+    (drone.boardId != null && (!Number.isInteger(drone.boardId) || drone.boardId < 1 || boardIds.has(drone.boardId))) ||
     (drone.role != null && typeof drone.role !== 'string') ||
+    (drone.groundVisionPort != null && (!Number.isInteger(drone.groundVisionPort) || drone.groundVisionPort < 1 || drone.groundVisionPort > 65535)) ||
     (drone.monitorPort != null && (!Number.isInteger(drone.monitorPort) || drone.monitorPort < 1 || drone.monitorPort > 65535))) {
     throw new Error('В drones.json нужны уникальные id, названия и IPv4-адреса аппаратов.');
   }
   droneIds.add(drone.id);
+  if (drone.boardId != null) boardIds.add(drone.boardId);
 }
 
 const assets = new Map([
@@ -23,6 +28,8 @@ const assets = new Map([
   ['/rehearsal.js', ['rehearsal.js', 'text/javascript; charset=utf-8']],
   ['/snake-simulator.js', ['snake-simulator.js', 'text/javascript; charset=utf-8']],
   ['/apple-detector.js', ['apple-detector.js', 'text/javascript; charset=utf-8']],
+  ['/route-editor.js', ['route-editor.js', 'text/javascript; charset=utf-8']],
+  ['/swarm-status.js', ['swarm-status.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
 
@@ -103,7 +110,7 @@ async function readDrone(drone) {
   const voltage = topics?.['/fmu/out/battery_status.voltage_v'];
   const reportedNetworkId = swarm?.live_params?.network_id;
   const peers = (Array.isArray(swarm?.peers) ? swarm.peers : [])
-    .filter(peer => peer.fresh === true && Number.isInteger(peer.drone_id))
+    .filter(peer => peer?.fresh === true && Number.isInteger(peer.drone_id))
     .map(peer => ({
       id: peer.drone_id,
       x: Number.isFinite(peer.position?.x) ? peer.position.x : null,
@@ -131,13 +138,20 @@ function readFleet() {
   return currentPoll;
 }
 
-async function sendSnapshot(response, drone) {
+async function sendSnapshot(response, drone, annotated = false) {
   try {
-    const query = new URLSearchParams({ topic: '/camera_1/image_raw', type: 'jpeg' });
-    const camera = await fetch(`http://${drone.host}:8080/snapshot?${query}`, {
-      signal: AbortSignal.timeout(4500),
+    const url = drone.groundVisionPort
+      ? `http://127.0.0.1:${drone.groundVisionPort}/${annotated ? 'frame' : 'snapshot'}`
+      : `http://${drone.host}:8080/snapshot?topic=/camera_1/image_raw&type=jpeg&qos_profile=sensor_data`;
+    const camera = await fetch(url, {
+      headers: { 'X-Camera-Check': '1' },
+      signal: AbortSignal.timeout(drone.groundVisionPort ? 12000 : 4500),
       redirect: 'error',
     });
+    if (camera.status === 204 && annotated) {
+      response.writeHead(204).end();
+      return;
+    }
     if (!camera.ok || !camera.headers.get('content-type')?.startsWith('image/jpeg') || !camera.body) {
       throw new Error('No JPEG snapshot');
     }
@@ -156,15 +170,79 @@ async function sendSnapshot(response, drone) {
   }
 }
 
-createServer(async (request, response) => {
+const server = createServer(async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   try {
+    const host = request.headers.host;
+    const localPort = server.address().port;
+    const localHosts = [`127.0.0.1:${localPort}`, `localhost:${localPort}`];
+    if (localPort === 80) localHosts.push('127.0.0.1', 'localhost');
+    if (!localHosts.includes(host) || (request.headers.origin && request.headers.origin !== `http://${host}`)) {
+      response.writeHead(403).end();
+      return;
+    }
+    const path = new URL(request.url, 'http://localhost').pathname;
+    const solo = /^\/api\/solo\/([a-z0-9-]+)\/(status|start|stop)$/.exec(path);
+    if (solo) {
+      const drone = drones.find(candidate => candidate.id === solo[1] && candidate.role === 'Лидер');
+      const method = solo[2] === 'status' ? 'GET' : 'POST';
+      if (!drone?.groundVisionPort) {
+        response.writeHead(404).end();
+      } else if (request.headers['x-flight-control'] !== '1') {
+        response.writeHead(403).end();
+      } else if (request.method !== method) {
+        response.writeHead(405, { Allow: method }).end();
+      } else {
+        try {
+          const result = await fetch(`http://127.0.0.1:${drone.groundVisionPort}/solo/${solo[2]}`, {
+            method,
+            headers: { 'X-Flight-Control': '1' },
+            signal: AbortSignal.timeout(6000),
+            redirect: 'error',
+          });
+          const body = await result.json();
+          response.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
+        } catch {
+          response.writeHead(502).end();
+        }
+      }
+      return;
+    }
+    const check = /^\/api\/camera\/([a-z0-9-]+)\/check$/.exec(path);
+    if (check && ['GET', 'POST'].includes(request.method)) {
+      const drone = drones.find(candidate => candidate.id === check[1]);
+      if (!drone?.groundVisionPort || request.headers['x-camera-check'] !== '1') {
+        response.writeHead(drone?.groundVisionPort ? 403 : 404).end();
+        return;
+      }
+      try {
+        const headers = { 'X-Camera-Check': '1' };
+        if (typeof request.headers['x-camera-run'] === 'string') {
+          headers['X-Camera-Run'] = request.headers['x-camera-run'];
+        }
+        const result = await fetch(`http://127.0.0.1:${drone.groundVisionPort}/check`, {
+          method: request.method,
+          headers,
+          signal: AbortSignal.timeout(12000),
+          redirect: 'error',
+        });
+        if (!result.ok) {
+          response.writeHead([400, 409].includes(result.status) ? result.status : 502).end();
+          return;
+        }
+        const data = await result.json();
+        response.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(data));
+      } catch (error) {
+        console.error(`Проверка камеры ${drone.name}: ${error.message}`);
+        response.writeHead(502).end();
+      }
+      return;
+    }
     if (request.method !== 'GET') {
       response.writeHead(405, { Allow: 'GET' }).end();
       return;
     }
-    const path = new URL(request.url, 'http://localhost').pathname;
     if (path === '/api/fleet') {
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       response.end(JSON.stringify({ drones: await readFleet(), checkedAt: Date.now() }));
@@ -176,10 +254,10 @@ createServer(async (request, response) => {
       response.end(JSON.stringify({ reports, checkedAt: Date.now() }));
       return;
     }
-    if (path.startsWith('/api/camera/')) {
-      const id = path.slice('/api/camera/'.length);
-      const drone = drones.find(candidate => candidate.id === id);
-      if (drone) await sendSnapshot(response, drone);
+    const snapshot = /^\/api\/camera\/([a-z0-9-]+)(\/frame)?$/.exec(path);
+    if (snapshot) {
+      const drone = drones.find(candidate => candidate.id === snapshot[1]);
+      if (drone && (!snapshot[2] || drone.groundVisionPort)) await sendSnapshot(response, drone, Boolean(snapshot[2]));
       else response.writeHead(404).end();
       return;
     }
@@ -194,6 +272,7 @@ createServer(async (request, response) => {
     if (!response.headersSent) response.writeHead(500);
     response.end();
   }
-}).listen(Number(process.env.PORT ?? 4173), '127.0.0.1', () => {
-  console.log(`Панель оператора: http://127.0.0.1:${process.env.PORT ?? 4173}/`);
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log(`Панель оператора: http://127.0.0.1:${server.address().port}/`);
 });

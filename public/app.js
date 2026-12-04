@@ -1,10 +1,13 @@
 import { duration, figures, positionAt, rehearse } from './rehearsal.js';
 import { detectBoxCandidates } from './apple-detector.js';
+import { mountRouteEditor } from './route-editor.js';
+import { classifyExchange } from './swarm-status.js';
 
 const ui = Object.fromEntries([...document.querySelectorAll('[id]')].map(element => [element.id, element]));
 const inputs = [...ui.checks.querySelectorAll('input')];
 const checksByMode = { demo: new Set(), live: new Set() };
 const ctx = ui.map.getContext('2d');
+const mapDroneColors = ['#fafafa', '#c9c9c9', '#a8a8a8'];
 let mode = 'demo';
 let mission = 'idle';
 let startedAt = 0;
@@ -13,6 +16,7 @@ let elapsed = 0;
 let liveFleet = null;
 let liveError = false;
 let liveRequest = null;
+let liveCompletion = null;
 let zoom = 1;
 const journal = { demo: [], live: [] };
 const timeFormat = new Intl.DateTimeFormat('ru-RU', { timeStyle: 'medium' });
@@ -25,6 +29,13 @@ let liveCheckedAt = null;
 let cameraCatalog = '';
 let visionFrame = null;
 let visionLoad = 0;
+let cameraCheckPending = false;
+let cameraPreviewUrl;
+let soloPending = false;
+let soloPolling = false;
+let soloCommandVersion = 0;
+let soloStatus = null;
+let radioPending = false;
 let monitorReports = [];
 let monitorRequest = null;
 let monitorCheckedAt = null;
@@ -174,19 +185,18 @@ function drawMap() {
   ui['zoom-reset'].disabled = zoom === 1;
 
   ctx.font = '12px Consolas, monospace';
-  ctx.fillStyle = '#8faac5';
+  ctx.fillStyle = '#bdbdbd';
   ctx.fillText('0,0', x(0) + 7, y(0) + 15);
   ctx.fillText('+X', width - 27, y(0) - 8);
   if (mode === 'live') {
     ui['map-empty'].hidden = Boolean(monitored.length || peers.length || boxes.length);
     ui['map-caption'].textContent = monitored.length ? `ArUco · ${leaderFrame || 'кадр без имени'} · ${fieldGridStep ? 'сетка полигона от (0,0)' : 'метрическая сетка'}` :
       station ? `Позиции соседей по данным «${station.name}» · метры` : 'Ожидаем координаты с борта';
-    for (const peer of peers) marker(`#${peer.id}`, peer.x, peer.y, '#66d9f4');
+    for (const peer of peers) marker(`#${peer.id}`, peer.x, peer.y, mapDroneColors[0]);
     for (const report of monitored) {
-      const color = report.role === 'Лидер' ? '#66d9f4' :
-        report.role?.includes('1') ? '#78e1be' : '#ffce88';
+      const color = mapDroneColors[report.role === 'Лидер' ? 0 : report.role?.includes('1') ? 1 : 2];
       ctx.strokeStyle = color;
-      ctx.globalAlpha = .52;
+      ctx.globalAlpha = .72;
       ctx.beginPath();
       const points = trails.get(report.id) ?? [];
       points.forEach((point, index) => {
@@ -200,13 +210,13 @@ function drawMap() {
     for (const box of boxes) boxMarker(box);
     return;
   }
-  ctx.fillStyle = '#10294180';
+  ctx.fillStyle = '#ffffff04';
   ctx.fillRect(x(-5.65), y(3.55), 11.3 * scale, 7.1 * scale);
-  ctx.strokeStyle = '#557b9b';
+  ctx.strokeStyle = '#767676';
   ctx.strokeRect(x(-5.65), y(3.55), 11.3 * scale, 7.1 * scale);
-  for (const drone of demoDrones()) {
-    ctx.strokeStyle = drone.color;
-    ctx.globalAlpha = .55;
+  for (const [index, drone] of demoDrones().entries()) {
+    ctx.strokeStyle = mapDroneColors[index];
+    ctx.globalAlpha = .72;
     ctx.beginPath();
     const flown = drone.track.filter(([at]) => at <= elapsed);
     flown.push([elapsed, ...position(drone)]);
@@ -218,14 +228,16 @@ function drawMap() {
     ctx.globalAlpha = 1;
   }
   for (const box of boxes) boxMarker(box);
-  for (const drone of demoDrones()) {
+  for (const [index, drone] of demoDrones().entries()) {
     const [px, py] = position(drone);
-    marker(drone.name, px, py, drone.color);
+    marker(drone.name, px, py, mapDroneColors[index]);
   }
 
   function boxMarker(box) {
-    ctx.fillStyle = '#c0aaff';
+    ctx.fillStyle = '#181818';
+    ctx.strokeStyle = '#e4e4e4';
     ctx.fillRect(x(box.x) - 5, y(box.y) - 5, 10, 10);
+    ctx.strokeRect(x(box.x) - 5, y(box.y) - 5, 10, 10);
   }
   function marker(label, px, py, color) {
     const markerX = x(px);
@@ -245,7 +257,7 @@ function drawMap() {
     const preferredX = px > rangeX / 2 ? markerX - 13 - labelWidth : markerX + 13;
     const labelX = Math.max(8, Math.min(width - labelWidth - 8, preferredX));
     const labelY = Math.max(17, markerY - 13);
-    ctx.fillStyle = '#0c1a2c';
+    ctx.fillStyle = '#181818';
     ctx.fillRect(labelX - 5, labelY - 13, labelWidth + 10, 18);
     ctx.fillStyle = color;
     ctx.fillText(label, labelX, labelY);
@@ -253,7 +265,7 @@ function drawMap() {
 }
 
 function line(x1, y1, x2, y2, axis) {
-  ctx.strokeStyle = axis ? '#466681' : '#264159';
+  ctx.strokeStyle = axis ? '#575757' : '#303030';
   ctx.beginPath();
   ctx.moveTo(x1, y1);
   ctx.lineTo(x2, y2);
@@ -353,24 +365,29 @@ function renderDetections() {
 
 function renderControls() {
   const count = checksByMode[mode].size;
+  const demo = mode === 'demo';
+  const running = mission === 'running';
+  const focusedAction = document.activeElement;
   ui.progress.textContent = `${count} / ${inputs.length}`;
   ui['progress-fill'].style.width = `${count / inputs.length * 100}%`;
-  ui.checks.disabled = mode === 'demo' && mission === 'running';
-  ui.scenario.disabled = mission === 'running';
-  ui['marker-demo'].disabled = mission === 'running';
-  ui['fail-demo'].disabled = mission === 'running' || Number(ui.scenario.value) === 1;
-  ui.launch.disabled = mode === 'live' || mission === 'running';
-  ui.launch.hidden = mode === 'live';
-  ui.launch.textContent = mode === 'demo' ? 'Запустить симуляцию' : 'Запустить миссию';
-  ui.stop.hidden = mode !== 'demo' || mission !== 'running';
+  ui.checks.disabled = demo && running;
+  ui.scenario.disabled = running;
+  ui['marker-demo'].disabled = running;
+  ui['fail-demo'].disabled = running || Number(ui.scenario.value) === 1;
+  ui.launch.disabled = !demo || running;
+  ui.launch.hidden = running;
+  ui.stop.hidden = !running;
+  ui.phase.hidden = !running;
+  if (demo && running && focusedAction === ui.launch) ui.stop.focus({ preventScroll: true });
+  if (demo && !running && focusedAction === ui.stop) ui.launch.focus({ preventScroll: true });
 
   const messages = {
     idle: 'Учебная симуляция готова к запуску.',
-    running: 'Учебная миссия выполняется.',
+    running: '',
     complete: `Фигура завершена · в строю ${rehearsal.result.assembled} · максимум за фигуру по PDF: ${rehearsal.result.figureMax}`,
     stopped: 'Учебная миссия остановлена.',
   };
-  ui['mission-status'].textContent = mode === 'live' ? 'Этот экран предназначен для мониторинга. Допуск подтверждает эксперт.' : messages[mission];
+  ui['mission-status'].textContent = messages[mission];
   renderSummary();
 }
 
@@ -381,7 +398,8 @@ function renderMode() {
   ui['mode-note'].textContent = demo ? 'Учебный полигон · лидер №31' : 'Команда «Чемпионы» · Обрик №31';
   ui.rehearsal.hidden = !demo;
   ui.monitor.hidden = demo;
-  ui['map-label'].textContent = demo ? 'Симуляция' : 'Стенд';
+  ui['solo-controls'].hidden = demo;
+  ui['board-status'].hidden = demo;
   ui['map-caption'].textContent = demo ? 'Локальные координаты · метры' : 'Координаты появятся после подключения источника';
   ui['map-empty'].hidden = demo;
   ui['route-legend'].hidden = false;
@@ -390,15 +408,144 @@ function renderMode() {
   ui['judge-view'].hidden = demo;
   ui['fleet-note'].textContent = demo ? 'Телеметрия учебного сценария' : 'ROS, полётный контроллер и питание';
   ui['check-note'].textContent = demo ? 'Техника безопасности и 4 проверки на земле' : 'Отметки оператора после проверки экспертом';
+  ui['check-guidance'].hidden = demo;
   ui['vision-note'].textContent = demo ? 'Два ящика в учебном сценарии' : 'Наземная проверка распознавания ящиков';
   ui['ground-vision'].hidden = demo;
+  ui['vision-check-controls'].hidden = demo;
   inputs.forEach(input => { input.checked = checksByMode[mode].has(input.id); });
   renderControls();
   renderFleet();
   renderDetections();
   renderEvents();
   drawMap();
+  renderRadio();
+  renderBoardStatus();
 }
+
+function renderBoardStatus() {
+  const leader = liveFleet?.find(drone => drone.role === 'Лидер');
+  const contact = soloStatus && soloStatus.state !== 'unavailable' && soloStatus.state !== 'uncertain';
+  const ready = soloStatus?.state === 'ready' || (soloStatus?.state === 'finished' && soloStatus.ready);
+  const running = soloStatus?.state === 'running';
+  const values = [
+    ['board-link', leader?.reached || contact ? 'Обрик на связи' : (liveCheckedAt || liveError ? 'Обрик не ответил' : 'Проверяем связь с Обриком'),
+      leader?.reached || contact ? 'ok' : 'wait'],
+    ['board-px4', leader?.connected === true ? 'PX4 подключён' : leader?.connected === false ? 'PX4 отключён' : 'Статус PX4 неизвестен',
+      leader?.connected === true ? 'ok' : 'wait'],
+    ['board-ready', ready ? 'Готов к запуску' : running ? 'Полётный сценарий выполняется' :
+      soloStatus?.state === 'blocked' ? 'Запуск заблокирован' : 'Готовность не подтверждена', ready ? 'ok' : 'wait'],
+  ];
+  for (const [id, label, tone] of values) {
+    ui[id].textContent = label;
+    ui[id].dataset.tone = tone;
+  }
+  ui['board-reason'].textContent = soloStatus?.message ?? '';
+}
+
+function renderRadio() {
+  const boards = ui['radio-boards'];
+  const pairs = ui['radio-pairs'];
+  const status = ui['radio-status'];
+  boards.replaceChildren();
+  pairs.replaceChildren();
+  ui['radio-check'].disabled = mode !== 'live' || radioPending;
+  if (mode !== 'live') {
+    status.textContent = 'Переключитесь в режим «Стенд» для проверки реальных бортов.';
+    return;
+  }
+  if (radioPending) {
+    status.textContent = 'Читаем свежие данные ESP-NOW с каждого борта…';
+    return;
+  }
+  if (!liveFleet?.length) {
+    status.textContent = 'Ожидаем телеметрию бортов.';
+    return;
+  }
+  status.textContent = liveFleet.length < 2
+    ? 'Для проверки в обе стороны добавьте второй борт с его IP и номером в drones.json.'
+    : `Обновлено в ${timeFormat.format(liveCheckedAt)}. Проверка по свежим входящим пакетам.`;
+  for (const drone of liveFleet) {
+    const radio = drone.swarm;
+    const detail = radio
+      ? `Мост ${radio.bridge ? 'активен' : 'не готов'} · сеть ${radio.networkId ?? '—'} · свежие соседи: ${radio.peers.map(peer => `№${peer.id}`).join(', ') || '—'}`
+      : 'Показания ESP-NOW недоступны';
+    const row = node('li');
+    row.append(node('strong', drone.name), node('span', detail, 'muted'));
+    boards.append(row);
+  }
+  for (const [index, a] of liveFleet.entries()) {
+    for (const b of liveFleet.slice(index + 1)) {
+      const exchange = classifyExchange(a, b);
+      const detail = {
+        unknown: 'Нужны номера и телеметрия обоих бортов',
+        network: 'ID сети не совпадает или неизвестен',
+        bridge: 'Один из мостов не готов',
+        both: 'Обмен в обе стороны подтверждён',
+        toA: `Только ${b.name} → ${a.name}`,
+        toB: `Только ${a.name} → ${b.name}`,
+        none: 'Свежих пакетов нет',
+      }[exchange];
+      const row = node('li');
+      const indicator = node('span', detail, 'status-chip');
+      indicator.dataset.tone = exchange === 'both' ? 'ok' : 'wait';
+      row.append(node('strong', `${a.name} ↔ ${b.name}`), indicator);
+      pairs.append(row);
+    }
+  }
+}
+
+function soloLeader() {
+  return liveFleet?.find(drone => drone.role === 'Лидер' && drone.groundVisionPort);
+}
+
+function renderSoloStatus() {
+  ui['solo-status'].textContent = soloStatus?.message ?? 'Ожидаем статус полёта с борта.';
+  ui['solo-start'].disabled = soloPending || !['ready', 'finished'].includes(soloStatus?.state) ||
+    (soloStatus.state === 'finished' && !soloStatus.ready);
+  ui['solo-stop'].disabled = soloPending || !['running', 'uncertain'].includes(soloStatus?.state);
+  renderBoardStatus();
+}
+
+async function updateSolo(action = 'status') {
+  const leader = soloLeader();
+  const polling = action === 'status';
+  if (mode !== 'live' || !leader || soloPending || (polling && soloPolling)) return;
+  if (polling) soloPolling = true;
+  else {
+    soloPending = true;
+    soloCommandVersion++;
+    renderSoloStatus();
+  }
+  const version = soloCommandVersion;
+  try {
+    const response = await fetch(`/api/solo/${encodeURIComponent(leader.id)}/${action}`, {
+      method: action === 'status' ? 'GET' : 'POST',
+      headers: { 'X-Flight-Control': '1' },
+    });
+    if (!response.ok && response.status !== 409) throw new Error('Solo status unavailable');
+    const data = await response.json();
+    if (version === soloCommandVersion) soloStatus = data;
+  } catch {
+    if (version === soloCommandVersion) {
+      const uncertain = !polling || ['running', 'uncertain'].includes(soloStatus?.state);
+      soloStatus = {
+        state: uncertain ? 'uncertain' : 'unavailable',
+        message: uncertain ? 'Связь с бортом потеряна. При необходимости перехватите управление пультом.' :
+          'Мост управления полётом не ответил.',
+      };
+    }
+  } finally {
+    if (polling) soloPolling = false;
+    else soloPending = false;
+    renderSoloStatus();
+  }
+}
+
+ui['solo-start'].onclick = () => {
+  const label = 'Подтвердите запуск. Полётная зона свободна, эксперт разрешил полёт, пилот держит пульт.';
+  if (confirm(label)) void updateSolo('start');
+};
+ui['solo-stop'].onclick = () => void updateSolo('stop');
 
 function renderMonitor() {
   const onboard = monitorReports.some(report => report.reachable);
@@ -502,9 +649,12 @@ function tick(now) {
 }
 
 async function pollLive() {
-  if (mode !== 'live' || liveRequest) return;
+  if (mode !== 'live') return;
+  if (liveRequest) return liveCompletion;
   const controller = new AbortController();
   liveRequest = controller;
+  let finish;
+  liveCompletion = new Promise(resolve => { finish = resolve; });
   ui.refresh.disabled = true;
   try {
     const response = await fetch('/api/fleet', { signal: controller.signal });
@@ -515,6 +665,13 @@ async function pollLive() {
     liveCheckedAt = checkedAt;
     liveError = false;
     renderCameraOptions(drones);
+    renderRadio();
+    renderBoardStatus();
+    if (soloLeader()) void updateSolo();
+    else {
+      soloStatus = null;
+      renderSoloStatus();
+    }
     const online = drones.filter(drone => drone.reached).length;
     const status = `Аппараты на связи: ${online} из ${drones.length}`;
     if (status !== lastLiveStatus) addEvent(status);
@@ -524,12 +681,19 @@ async function pollLive() {
     liveFleet = null;
     liveCheckedAt = null;
     renderCameraOptions([]);
+    renderRadio();
+    soloStatus = null;
+    renderSoloStatus();
     liveError = true;
     const status = 'Сервер телеметрии не ответил';
     if (status !== lastLiveStatus) addEvent(status);
     lastLiveStatus = status;
   } finally {
-    if (controller === liveRequest) liveRequest = null;
+    if (controller === liveRequest) {
+      liveRequest = null;
+      liveCompletion = null;
+    }
+    finish();
     if (mode === 'live' && !controller.signal.aborted) {
       renderFleet();
       renderSummary();
@@ -609,7 +773,7 @@ ui['marker-demo'].onchange = resetRehearsal;
 ui['fail-demo'].onchange = resetRehearsal;
 
 function renderCameraOptions(drones) {
-  const catalog = drones.map(drone => `${drone.id}:${drone.name}`).join(',');
+  const catalog = drones.map(drone => `${drone.id}:${drone.name}:${drone.groundVisionPort ?? ''}`).join(',');
   if (catalog === cameraCatalog) return;
   const before = ui['vision-drone'].value;
   cameraCatalog = catalog;
@@ -617,6 +781,7 @@ function renderCameraOptions(drones) {
     ui['vision-drone'].replaceChildren(...drones.map(drone => {
       const option = node('option', drone.name);
       option.value = drone.id;
+      option.dataset.groundVision = Boolean(drone.groundVisionPort);
       return option;
     }));
     if (drones.some(drone => drone.id === before)) ui['vision-drone'].value = before;
@@ -625,6 +790,21 @@ function renderCameraOptions(drones) {
   }
   ui['vision-drone'].disabled = !drones.length;
   ui['vision-snapshot'].disabled = !drones.length;
+  updateCameraCheckButton();
+}
+
+function updateCameraCheckButton() {
+  const selected = ui['vision-drone'].selectedOptions[0];
+  ui['vision-check'].disabled = cameraCheckPending || selected?.dataset.groundVision !== 'true';
+  ui['vision-check-last'].disabled = ui['vision-check'].disabled;
+  ui['vision-snapshot'].disabled = cameraCheckPending || !cameraCatalog;
+}
+
+function showCameraCheckResult(name, result) {
+  const markers = result.markers.map(marker => marker.figure ? `${marker.id} (${marker.figure})` : marker.id);
+  const message = `${name} · Коробки ${result.boxes.length}/2: ${result.boxes.join(', ') || '—'} · ArUco: ${markers.join(', ') || '—'}`;
+  ui['vision-check-result'].textContent = message;
+  return message;
 }
 
 function analyzeFrame() {
@@ -658,6 +838,7 @@ async function loadFrame(blob, source, request) {
     visionCtx.clearRect(0, 0, visionCanvas.width, visionCanvas.height);
     visionCtx.drawImage(bitmap, 0, 0, visionCanvas.width, visionCanvas.height);
     visionFrame = { pixels: visionCtx.getImageData(0, 0, visionCanvas.width, visionCanvas.height), source, time: Date.now() };
+    hideCameraPreview();
     visionCanvas.hidden = false;
     ui['vision-placeholder'].hidden = true;
     ui['vision-clear'].disabled = false;
@@ -667,6 +848,73 @@ async function loadFrame(blob, source, request) {
   } finally {
     bitmap.close();
   }
+}
+
+function hideCameraPreview() {
+  const image = ui['vision-live-frame'];
+  image.hidden = true;
+  image.removeAttribute('src');
+  if (cameraPreviewUrl) URL.revokeObjectURL(cameraPreviewUrl);
+  cameraPreviewUrl = undefined;
+}
+
+async function showCameraPreview(endpoint, name) {
+  const response = await fetch(endpoint).catch(() => null);
+  if (response?.status !== 200) return;
+  const image = ui['vision-live-frame'];
+  const url = URL.createObjectURL(await response.blob());
+  if (cameraPreviewUrl) URL.revokeObjectURL(cameraPreviewUrl);
+  cameraPreviewUrl = url;
+  image.src = url;
+  image.hidden = false;
+  visionFrame = null;
+  visionCanvas.hidden = true;
+  ui['vision-placeholder'].hidden = true;
+  ui['vision-clear'].disabled = false;
+  ui['vision-source'].textContent = `${name} · Обработанный кадр · ${timeFormat.format(Date.now())}`;
+  ui['vision-result'].textContent = '';
+}
+
+async function watchCameraCheck(camera, name, runId, start = false) {
+  const endpoint = `${camera}/check`;
+  const headers = { 'X-Camera-Check': '1' };
+  const status = ui['vision-check-result'];
+  let canStart = start;
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    if (canStart) {
+      const request = await fetch(endpoint, {
+        method: 'POST',
+        headers: { ...headers, 'X-Camera-Run': runId },
+      }).catch(() => null);
+      if (request?.status === 409) {
+        status.textContent = `${name} · Проверка уже выполняется. Откройте «Последний результат».`;
+        return null;
+      }
+      if (request?.status === 400) throw new Error('Invalid run identifier');
+      if (request?.ok) canStart = false;
+    }
+
+    const progress = await fetch(endpoint, { headers }).catch(() => null);
+    if (!progress?.ok) {
+      status.textContent = `${name} · Ждём восстановления связи с бортом…`;
+    } else {
+      const result = await progress.json();
+      if (result.runId === runId) {
+        canStart = false;
+        if (result.state === 'error') throw new Error(result.error);
+        if (result.frames) {
+          status.textContent = `${showCameraCheckResult(name, result)} · кадров: ${result.frames}`;
+          await showCameraPreview(`${camera}/frame`, name).catch(() => {});
+        } else {
+          status.textContent = `${name} · Ожидаем первый кадр с борта…`;
+        }
+        if (result.state === 'done') return result;
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 750));
+  }
+  throw new Error('Camera check timed out');
 }
 
 ui['vision-file'].onchange = async () => {
@@ -691,15 +939,64 @@ ui['vision-snapshot'].onclick = async () => {
     if (!response.ok) throw new Error('Camera unavailable');
     await loadFrame(await response.blob(), `Бортовая камера · ${name}`, request);
   } catch {
-    if (request === visionLoad) ui['vision-result'].textContent = 'Дрон не отдал кадр. Проверьте видеосервер или загрузите сохранённое изображение.';
+    if (request === visionLoad) ui['vision-result'].textContent = 'Дрон не отдал свежий кадр. Проверьте связь с бортом и камеру.';
   } finally {
-    ui['vision-snapshot'].disabled = !cameraCatalog;
+    updateCameraCheckButton();
+  }
+};
+
+ui['vision-drone'].onchange = updateCameraCheckButton;
+ui['vision-check-last'].onclick = async () => {
+  const select = ui['vision-drone'];
+  const name = select.selectedOptions[0].textContent;
+  const status = ui['vision-check-result'];
+  const camera = `/api/camera/${encodeURIComponent(select.value)}`;
+  const endpoint = `${camera}/check`;
+  cameraCheckPending = true;
+  updateCameraCheckButton();
+  status.textContent = `${name} · Читаем последний результат…`;
+  try {
+    const response = await fetch(endpoint, { headers: { 'X-Camera-Check': '1' } });
+    if (!response.ok) throw new Error('Camera check status unavailable');
+    const result = await response.json();
+    if (result.state === 'done') showCameraCheckResult(name, result);
+    else if (result.state === 'running') {
+      const completed = await watchCameraCheck(camera, name, result.runId);
+      if (completed) showCameraCheckResult(name, completed);
+    }
+    else status.textContent = `${name} · Завершённой проверки пока нет.`;
+  } catch {
+    status.textContent = `${name} · Не удалось получить результат с борта.`;
+  } finally {
+    cameraCheckPending = false;
+    updateCameraCheckButton();
+  }
+};
+ui['vision-check'].onclick = async () => {
+  const select = ui['vision-drone'];
+  const status = ui['vision-check-result'];
+  const name = select.selectedOptions[0].textContent;
+  const camera = `/api/camera/${encodeURIComponent(select.value)}`;
+  cameraCheckPending = true;
+  hideCameraPreview();
+  ui['vision-placeholder'].hidden = !visionCanvas.hidden;
+  updateCameraCheckButton();
+  status.textContent = `${name} · Наземная проверка выполняется на борту…`;
+  try {
+    const result = await watchCameraCheck(camera, name, crypto.randomUUID(), true);
+    if (result) addEvent(showCameraCheckResult(name, result));
+  } catch {
+    status.textContent = `${name} · Проверка не выполнена. Проверьте SSH-туннель и журнал на борту.`;
+  } finally {
+    cameraCheckPending = false;
+    updateCameraCheckButton();
   }
 };
 
 ui['vision-clear'].onclick = () => {
   visionLoad++;
   visionFrame = null;
+  hideCameraPreview();
   visionCanvas.hidden = true;
   ui['vision-placeholder'].hidden = false;
   ui['vision-clear'].disabled = true;
@@ -754,6 +1051,7 @@ function setJudgeView(enabled) {
     ui['fleet-note'].textContent = enabled ? 'Актуальные координаты с борта' : 'ROS, полётный контроллер и питание';
     renderFleet();
   }
+  renderSection();
 }
 
 ui['judge-view'].onclick = () => setJudgeView(!document.body.classList.contains('judge-view'));
@@ -762,10 +1060,56 @@ ui.refresh.onclick = () => {
   clearTimeout(monitorCadence);
   pollMonitor();
 };
+ui['radio-check'].onclick = async () => {
+  radioPending = true;
+  renderRadio();
+  try { await pollLive(); }
+  finally {
+    radioPending = false;
+    renderRadio();
+  }
+};
+
+const sectionCards = {
+  overview: ['.mission-panel', '#map-panel', '#fleet-section', '.recognition'],
+  'route-section': ['#route-section', '#map-panel'],
+  'fleet-section': ['#fleet-section', '#radio-section'],
+  'vision-lab': ['#vision-lab', '.recognition'],
+  'check-section': ['#check-section'],
+  activity: ['#activity'],
+};
+const pageTitles = {
+  overview: 'Мониторинг миссии', 'route-section': 'Карта и маршрут', 'fleet-section': 'Аппараты и связь',
+  'vision-lab': 'Камера', 'check-section': 'Допуск', activity: 'Журнал',
+};
+function renderSection() {
+  const requested = location.hash.slice(1);
+  const page = !document.body.classList.contains('judge-view') && Object.hasOwn(sectionCards, requested)
+    ? requested : 'overview';
+  const active = sectionCards[page];
+  document.body.dataset.section = page;
+  for (const selector of new Set(Object.values(sectionCards).flat())) {
+    document.querySelector(selector).hidden = !active.includes(selector);
+  }
+  document.querySelector('.summary').hidden = page !== 'overview';
+  ui['page-title'].textContent = pageTitles[page];
+  for (const link of document.querySelectorAll('.section-nav a')) {
+    if (link.hash === `#${page}`) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  drawMap();
+}
+
+window.addEventListener('hashchange', () => {
+  renderSection();
+  window.scrollTo(0, 0);
+});
 ui['zoom-in'].onclick = () => { zoom = Math.min(2.25, zoom + .25); drawMap(); };
 ui['zoom-out'].onclick = () => { zoom = Math.max(.75, zoom - .25); drawMap(); };
 ui['zoom-reset'].onclick = () => { zoom = 1; drawMap(); };
 new ResizeObserver(drawMap).observe(ui.map);
+mountRouteEditor(ui);
+renderSection();
 setInterval(pollLive, 3000);
 renderMode();
 if (query.has('live')) {
