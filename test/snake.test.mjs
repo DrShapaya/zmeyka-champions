@@ -4,11 +4,11 @@ import { figures, simulateSnake } from '../public/snake-simulator.js';
 import { duration, positionAt, rehearse } from '../public/rehearsal.js';
 
 for (const [markerId, label] of figures) {
-  test(`${label}: цепочка проходит одну фигуру след в след и садится в свои точки`, () => {
+  test(`${label}: цепочка проходит фигуру след в след и садится в текущих узлах`, () => {
     const run = simulateSnake({ markerId });
-    const start = run.timeline[0].positions;
     const end = run.timeline.at(-1).positions;
-    assert.deepEqual(end, start);
+    const beforeLanding = run.timeline.at(-2).positions;
+    for (const [id, point] of Object.entries(end)) assert.deepEqual(point, [...beforeLanding[id].slice(0, 2), 0]);
     assert.equal(run.assembled, 3);
     assert.equal(run.figureMax, 20);
     assert.ok(run.elapsed < 600);
@@ -30,7 +30,7 @@ for (const [markerId, label] of figures) {
         for (const { track } of replay.drones) {
           assert.ok(track.every(([at], i) => !i || at >= track[i - 1][0]));
           assert.equal(positionAt(track, 0)[2], 0);
-          assert.deepEqual(positionAt(track, 0), positionAt(track, duration));
+          assert.equal(positionAt(track, duration)[2], 0);
           for (let t = 0; t < duration; t += 0.25) assert.ok(positionAt(track, t).every(Number.isFinite));
         }
       }
@@ -49,7 +49,7 @@ test('выбор ближайшего по расстоянию и меньше�
 });
 
 test('цепочка ждёт подтверждения и пропускает ведомого после тайм-аута', () => {
-  const run = simulateSnake({ markerId: 48, lostAck: [33] });
+  const run = simulateSnake({ markerId: 12, lostAck: [33] });
   assert.equal(run.assembled, 2);
   assert.equal(run.figureMax, 13);
   const command = run.timeline.find(event => event.event === 'join-command' && event.id === 33);
@@ -61,8 +61,8 @@ test('цепочка ждёт подтверждения и пропускает
 });
 
 test('один лидер, отсутствие объектов, запоздалое подтверждение и неизвестный ID', () => {
-  assert.equal(simulateSnake({ markerId: 42, followers: [] }).figureMax, 7);
-  assert.equal(simulateSnake({ markerId: 6, detections: [] }).figureMax, 7);
+  assert.equal(simulateSnake({ markerId: 3, followers: [] }).figureMax, 7);
+  assert.equal(simulateSnake({ markerId: 15, detections: [] }).figureMax, 7);
   assert.equal(simulateSnake({ markerId: 0, ackDelay: 181 }).figureMax, 7);
   assert.throws(() => simulateSnake({ markerId: 99 }), /Неизвестный/);
 });

@@ -9,6 +9,38 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { parseFieldMap } from '../public/route-editor.js';
 import { classifyExchange } from '../public/swarm-status.js';
+import { createSwarmMonitor } from '../swarm-monitor.mjs';
+
+test('swarm reports use live board data and ESP-NOW peer distances', () => {
+  const leader = { id: 'leader', boardId: 31, host: '192.0.2.31', role: 'Лидер' };
+  const follower = { id: 'follower', boardId: 32, host: '192.0.2.32', role: 'Ведомый' };
+  let time = 10000;
+  const receiver = createSwarmMonitor([leader, follower], { now: () => time });
+  const packet = {
+    source: 'drone_telemetry', frame_id: 'aruco_map', drone_id: 31, team_id: 44,
+    espnow_mode: 'UART:/dev/ttyS2', run_id: 'trial', timestamp: 10,
+    stage: 'FIGURE', x: -0.5, y: 1.5, z: 1.3, marker_decoded: true, marker_id: 12, chain: [31, 32],
+    peers: { 32: { dist_to_prev: 1.42, age_sec: 0.2 } },
+    grid: { origin_x: -1.5, origin_y: -1.5, step: 1 }, trace: [[-1.5, 1.5], [-0.5, 1.5]],
+    boxes: [{ x: 0.5, y: 0.5, color: 'синий', detectedAt: '2026-12-04T10:00:00Z' }],
+  };
+  const ingest = (body, address = leader.host) => receiver.receive(Buffer.from(JSON.stringify(body)), address);
+  ingest(packet, follower.host);
+  ingest({ ...packet, espnow_mode: 'SIM_UDP' });
+  assert.equal(receiver.report(leader), null);
+  ingest(packet);
+  const actual = receiver.report(leader);
+  assert.equal(actual.mission.markerId, 12);
+  assert.equal(actual.mission.boxes[0].detectedAt, '2026-12-04T10:00:00Z');
+  assert.deepEqual(actual.mission.distances, [{ from: 31, to: 32, m: 1.42 }]);
+  assert.deepEqual(actual.mission.trace[1], { x: -.5, y: 1.5 });
+  ingest({ ...packet, timestamp: 9, marker_id: 0 });
+  assert.equal(receiver.report(leader).mission.markerId, 12);
+  time += 1000;
+  assert.deepEqual(receiver.report(leader).mission.distances, []);
+  time += 600;
+  assert.equal(receiver.report(leader), null);
+});
 
 test('ESP-NOW needs reciprocal observations on matching networks and ready bridges', () => {
   const board = (boardId, peers, networkId = 44, bridge = true) => ({
@@ -93,4 +125,20 @@ test('panel proxies camera and flight status through a loopback bridge', { timeo
   assert.equal((await snapshot.arrayBuffer()).byteLength, 4);
   assert.equal((await fetch(base + '/api/camera/test-31/frame')).status, 204);
   assert.equal((await fetch(base + '/route-editor.js')).status, 200);
+  const competition = spawn(process.execPath, ['server.mjs', '--competition'], {
+    env: { ...process.env, PORT: '0', DRONES_CONFIG: roster }, stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  t.after(() => competition.kill());
+  const lines = createInterface({ input: competition.stdout });
+  const [competitionLine] = await once(lines, 'line', { signal: AbortSignal.timeout(6000) });
+  const competitionUrl = /http:\/\/127\.0\.0\.1:\d+/.exec(competitionLine)[0];
+  const priorTraffic = traffic.length;
+  assert.equal((await fetch(competitionUrl + '/api/panel-mode').then(res => res.json())).competition, true);
+  for (const command of ['start', 'stop']) {
+    assert.equal((await fetch(competitionUrl + `/api/solo/test-31/${command}`, { method: 'POST', headers })).status, 403);
+  }
+  assert.equal((await fetch(competitionUrl + '/api/camera/test-31/check', {
+    method: 'POST', headers: { 'X-Camera-Check': '1' },
+  })).status, 403);
+  assert.equal(traffic.length, priorTraffic);
 });

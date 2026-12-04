@@ -1,14 +1,14 @@
 // Discrete model of the competition. Coordinates and radio acknowledgements
 // come from the simulated field, never from the live monitoring endpoints.
 export const figures = new Map([
-  [0, 'Квадрат'], [42, 'Прямоугольник'], [48, 'Трапеция'], [6, 'Ромб'],
+  [0, 'Квадрат'], [3, 'Прямоугольник'], [12, 'Трапеция'], [15, 'Ромб'],
 ]);
 
 const figureRoutes = new Map([
   [0, [[1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1], [0, 0]]],
-  [42, [[1, 0], [2, 0], [3, 0], [3, 1], [2, 1], [1, 1], [0, 1], [0, 0]]],
-  [48, [[1, 0], [2, 0], [3, 0], [2, 1], [1, 1], [0, 0]]],
-  [6, [[1, 1], [2, 2], [3, 1], [4, 0], [3, -1], [2, -2], [1, -1], [0, 0]]],
+  [3, [[1, 0], [2, 0], [3, 0], [3, 1], [2, 1], [1, 1], [0, 1], [0, 0]]],
+  [12, [[1, 0], [2, 0], [3, 0], [2, 1], [1, 1], [0, 0]]],
+  [15, [[1, 1], [2, 2], [3, 1], [4, 0], [3, -1], [2, -2], [1, -1], [0, 0]]],
 ]);
 const key = (point) => point.join(',');
 const metric = ([ax, ay], [bx, by]) => (ax - bx) ** 2 + (ay - by) ** 2;
@@ -127,20 +127,8 @@ export function simulateSnake({
   for (const point of figure.slice(0, chain.length - 1)) move(point, 'clear-figure');
   record('figure-complete');
 
-  // In the grid model, route each aircraft to its own pad while the others hold.
-  // All participating aircraft descend together after reaching those pads.
-  const parking = [...chain.slice(1).reverse(), leader];
-  for (const drone of parking) {
-    const occupied = chain.filter(other => other !== drone).map(other => states.get(other.id).slice(0, 2));
-    const current = states.get(drone.id).slice(0, 2);
-    for (const point of routeTo(current, drone.pad, occupied)) {
-      time++;
-      states.set(drone.id, [...point, 1]);
-      record('return-to-pad', { id: drone.id });
-    }
-  }
   time++;
-  chain.forEach(drone => states.set(drone.id, [...drone.pad, 0]));
+  chain.forEach(drone => states.set(drone.id, [...states.get(drone.id).slice(0, 2), 0]));
   record('landed');
   return { markerId, timeline, assembled: chain.length, figureMax: [0, 7, 13, 20][chain.length], elapsed: time };
 }

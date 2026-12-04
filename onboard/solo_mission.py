@@ -52,7 +52,6 @@ def validate(raw):
     marker_figures = FIGURES
     expected_marker = raw.get("expectedStartMarker")
     if expected_marker is not None:
-        marker_figures = {0: "Квадрат", 3: "Прямоугольник", 12: "Трапеция", 15: "Ромб"}
         if type(expected_marker) is not int or expected_marker not in marker_figures:
             raise ValueError("Ожидается стартовая угловая метка 0, 3, 12 или 15")
     navigation_frame = raw.get("navigationFrame", "map")

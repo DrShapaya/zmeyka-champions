@@ -35,6 +35,7 @@ let soloPending = false;
 let soloPolling = false;
 let soloCommandVersion = 0;
 let soloStatus = null;
+let competition = false;
 let radioPending = false;
 let monitorReports = [];
 let monitorRequest = null;
@@ -151,14 +152,19 @@ function drawMap() {
   }
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  const station = mode === 'live' && liveFleet?.find(drone => drone.swarm?.peers.some(peer => peer.x !== null && peer.y !== null));
+  const station = mode === 'live' && !competition &&
+    liveFleet?.find(drone => drone.swarm?.peers.some(peer => peer.x !== null && peer.y !== null));
   const positioned = monitorReports.filter(report => report.position);
   const leaderFrame = positioned.find(report => report.role === 'Лидер')?.position.frame ?? positioned[0]?.position.frame;
   const monitored = positioned.filter(report => report.position.frame === leaderFrame);
   const peers = !monitored.length && station ? station.swarm.peers.filter(peer => peer.x !== null && peer.y !== null) : [];
   const boxes = mode === 'live' ? liveBoxes() ?? [] : rehearsal.boxes.filter(item => item.at <= elapsed);
+  const liveMission = mode === 'live' ? leaderMission() : null;
+  const grid = liveMission?.grid;
+  const onboardTrace = liveMission?.trace ?? [];
   const coordinates = mode === 'live' ? [
-    ...peers, ...monitored.map(report => report.position), ...boxes,
+    ...peers, ...monitored.map(report => report.position), ...boxes, ...onboardTrace,
+    ...(grid ? [grid, { x: grid.x + 3 * grid.step, y: grid.y + 3 * grid.step }] : []),
     ...monitored.flatMap(report => trails.get(report.id) ?? []),
   ] : [];
   const rangeX = Math.max(mode === 'live' ? 3 : 6, ...coordinates.map(point => Math.abs(point.x)));
@@ -167,16 +173,26 @@ function drawMap() {
   const x = value => width / 2 + value * scale;
   const y = value => height / 2 - value * scale;
 
-  const baseStep = mode === 'live' ? fieldGridStep ?? 1 : 1;
+  const baseStep = mode === 'live' ? grid?.step ?? fieldGridStep ?? 1 : 1;
   const gridUnits = baseStep * Math.max(1, Math.ceil(16 / (scale * baseStep)));
   const gridStep = gridUnits * scale;
-  for (let dx = -Math.ceil(width / gridStep / 2); dx <= width / gridStep / 2; dx++) {
+  for (let dx = -Math.ceil(width / gridStep / 2); !grid && dx <= width / gridStep / 2; dx++) {
     const column = width / 2 + dx * gridStep;
     line(column, 0, column, height, dx === 0);
   }
-  for (let dy = -Math.ceil(height / gridStep / 2); dy <= height / gridStep / 2; dy++) {
+  for (let dy = -Math.ceil(height / gridStep / 2); !grid && dy <= height / gridStep / 2; dy++) {
     const row = height / 2 + dy * gridStep;
     line(0, row, width, row, dy === 0);
+  }
+  if (grid) {
+    const endX = grid.x + 3 * grid.step;
+    const endY = grid.y + 3 * grid.step;
+    for (let index = 0; index < 4; index++) {
+      const column = x(grid.x + index * grid.step);
+      const row = y(grid.y + index * grid.step);
+      line(column, y(grid.y), column, y(endY), false);
+      line(x(grid.x), row, x(endX), row, false);
+    }
   }
   ui['map-scale'].textContent = `${gridUnits.toLocaleString('ru-RU', { maximumFractionDigits: 3 })} м`;
   ui['map-scale'].style.width = `${gridStep}px`;
@@ -190,7 +206,7 @@ function drawMap() {
   ctx.fillText('+X', width - 27, y(0) - 8);
   if (mode === 'live') {
     ui['map-empty'].hidden = Boolean(monitored.length || peers.length || boxes.length);
-    ui['map-caption'].textContent = monitored.length ? `ArUco · ${leaderFrame || 'кадр без имени'} · ${fieldGridStep ? 'сетка полигона от (0,0)' : 'метрическая сетка'}` :
+    ui['map-caption'].textContent = monitored.length ? `ArUco · ${leaderFrame || 'кадр без имени'} · ${grid ? 'сетка с борта' : fieldGridStep ? 'сетка полигона от (0,0)' : 'метрическая сетка'}` :
       station ? `Позиции соседей по данным «${station.name}» · метры` : 'Ожидаем координаты с борта';
     for (const peer of peers) marker(`#${peer.id}`, peer.x, peer.y, mapDroneColors[0]);
     for (const report of monitored) {
@@ -198,7 +214,7 @@ function drawMap() {
       ctx.strokeStyle = color;
       ctx.globalAlpha = .72;
       ctx.beginPath();
-      const points = trails.get(report.id) ?? [];
+      const points = report.role === 'Лидер' && onboardTrace.length ? onboardTrace : trails.get(report.id) ?? [];
       points.forEach((point, index) => {
         if (index === 0) ctx.moveTo(x(point.x), y(point.y));
         else ctx.lineTo(x(point.x), y(point.y));
@@ -398,7 +414,7 @@ function renderMode() {
   ui['mode-note'].textContent = demo ? 'Учебный полигон · лидер №31' : 'Команда «Чемпионы» · Обрик №31';
   ui.rehearsal.hidden = !demo;
   ui.monitor.hidden = demo;
-  ui['solo-controls'].hidden = demo;
+  ui['solo-controls'].hidden = demo || competition || document.body.classList.contains('judge-view');
   ui['board-status'].hidden = demo;
   ui['map-caption'].textContent = demo ? 'Локальные координаты · метры' : 'Координаты появятся после подключения источника';
   ui['map-empty'].hidden = demo;
@@ -509,7 +525,8 @@ function renderSoloStatus() {
 async function updateSolo(action = 'status') {
   const leader = soloLeader();
   const polling = action === 'status';
-  if (mode !== 'live' || !leader || soloPending || (polling && soloPolling)) return;
+  if (mode !== 'live' || !leader || (!polling && (competition || document.body.classList.contains('judge-view'))) ||
+    soloPending || (polling && soloPolling)) return;
   if (polling) soloPolling = true;
   else {
     soloPending = true;
@@ -1047,6 +1064,7 @@ function setJudgeView(enabled) {
   document.body.classList.toggle('judge-view', enabled);
   ui['judge-view'].setAttribute('aria-pressed', enabled);
   ui['judge-view'].textContent = enabled ? 'Вернуть стенд' : 'Экран эксперта';
+  ui['solo-controls'].hidden = enabled || competition || mode !== 'live';
   if (mode === 'live') {
     ui['fleet-note'].textContent = enabled ? 'Актуальные координаты с борта' : 'ROS, полётный контроллер и питание';
     renderFleet();
@@ -1111,8 +1129,20 @@ new ResizeObserver(drawMap).observe(ui.map);
 mountRouteEditor(ui);
 renderSection();
 setInterval(pollLive, 3000);
+try {
+  const response = await fetch('/api/panel-mode');
+  if (!response.ok) throw new Error('Panel mode unavailable');
+  ({ competition } = await response.json());
+} catch {
+  competition = true;
+}
 renderMode();
-if (query.has('live')) {
+if (competition) {
+  ui['demo-mode'].hidden = true;
+  ui['live-mode'].click();
+  setJudgeView(true);
+  ui['judge-view'].hidden = true;
+} else if (query.has('live')) {
   ui['live-mode'].click();
   if (query.has('judge')) setJudgeView(true);
 }

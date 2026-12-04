@@ -23,7 +23,7 @@ FIELD = {
     "height": 0.90, "speed": 0.5, "yaw": 0, "seconds": 90, "frameSize": [320, 240],
     "dictionary": "DICT_4X4_50", "colors": ["red=ff0000", "yellow=ffff00"],
     "starts": [{"search": [[0, 0], [1, 0], [2, 0], [2, 1]],
-                "figures": {"42": [[0, 0], [1, 0], [2, 0], [2, 1], [1, 1], [0, 1], [0, 0]]}}],
+                "figures": {"3": [[0, 0], [1, 0], [2, 0], [2, 1], [1, 1], [0, 1], [0, 0]]}}],
 }
 
 
@@ -65,7 +65,7 @@ def frame(marker=False, target=None, ring=False):
     image = np.full((240, 320, 3), 235, np.uint8)
     if marker:
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        code = cv2.aruco.generateImageMarker(dictionary, 42, 72)
+        code = cv2.aruco.generateImageMarker(dictionary, 3, 72)
         image[20:92, 20:92] = cv2.cvtColor(code, cv2.COLOR_GRAY2BGR)
     if target:
         box = cv2.boxPoints(((148, 135), (36, 36), 45)).astype(np.int32)
@@ -141,7 +141,7 @@ class SoloMissionTests(unittest.TestCase):
         drone = FakeDrone([frame()] + [frame(marker=True)] * 3 +
                           [frame(target=(0, 0, 255))] * 3 + [frame(target=(0, 255, 255))] * 3)
         result, log = self.execute(drone)
-        self.assertEqual(result["markerId"], 42)
+        self.assertEqual(result["markerId"], 3)
         self.assertEqual([item["color"] for item in result["boxes"]], ["red", "yellow"])
         self.assertTrue(all(math.isfinite(item["x"]) and "detectedAt" in item for item in result["boxes"]))
         self.assertEqual(drone.landings, 1)

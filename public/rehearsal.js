@@ -30,7 +30,7 @@ export function rehearse(markerId, count, loseAck = false) {
     'assembly-ended': () => 'Сборка завершена по тайм-ауту',
     'return-to-entry': () => 'Возврат к точке входа',
     'figure-start': () => 'Выполнение фигуры',
-    'figure-complete': () => 'Возврат и посадка',
+    'figure-complete': () => 'Синхронная посадка',
     landed: () => 'Миссия завершена',
   };
   const phases = [];

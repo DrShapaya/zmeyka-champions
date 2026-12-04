@@ -2,9 +2,11 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
+import { createSwarmMonitor } from './swarm-monitor.mjs';
 
 const rosterPath = process.env.DRONES_CONFIG ? resolve(process.env.DRONES_CONFIG) : new URL('./drones.json', import.meta.url);
 const port = Number(process.env.PORT ?? 4173);
+const competition = process.env.PANEL_MODE === 'competition' || process.argv.includes('--competition');
 const drones = JSON.parse(await readFile(rosterPath, 'utf8'));
 if (!Array.isArray(drones) || !drones.length) throw new Error('В списке должен быть хотя бы один аппарат.');
 const droneIds = new Set();
@@ -21,6 +23,11 @@ for (const drone of drones) {
   droneIds.add(drone.id);
   if (drone.boardId != null) boardIds.add(drone.boardId);
 }
+const swarmMonitor = createSwarmMonitor(drones, {
+  bind: process.env.SWARM_BIND,
+  port: Number(process.env.SWARM_PORT ?? 5005),
+  team: Number(process.env.SWARM_TEAM_ID ?? 44),
+});
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -52,6 +59,12 @@ function objectOrNull(value) {
 }
 
 async function readMission(drone) {
+  const swarm = swarmMonitor.report(drone);
+  if (swarm) return swarm;
+  if (competition) {
+    return { id: drone.id, name: drone.name, role: drone.role, reachable: false,
+      position: null, mission: null, groundVision: null };
+  }
   const data = drone.monitorPort ?
     objectOrNull(await getJson(`http://${drone.host}:${drone.monitorPort}/api/mission`, 550)) : null;
   return {
@@ -193,6 +206,9 @@ const server = createServer(async (request, response) => {
         response.writeHead(403).end();
       } else if (request.method !== method) {
         response.writeHead(405, { Allow: method }).end();
+      } else if (competition) {
+        response.writeHead(method === 'GET' ? 200 : 403, { 'Content-Type': 'application/json; charset=utf-8' })
+          .end(JSON.stringify({ state: 'blocked', message: 'Зачётный режим: веб только для мониторинга.' }));
       } else {
         try {
           const result = await fetch(`http://127.0.0.1:${drone.groundVisionPort}/solo/${solo[2]}`, {
@@ -211,6 +227,10 @@ const server = createServer(async (request, response) => {
     }
     const check = /^\/api\/camera\/([a-z0-9-]+)\/check$/.exec(path);
     if (check && ['GET', 'POST'].includes(request.method)) {
+      if (competition && request.method === 'POST') {
+        response.writeHead(403).end();
+        return;
+      }
       const drone = drones.find(candidate => candidate.id === check[1]);
       if (!drone?.groundVisionPort || request.headers['x-camera-check'] !== '1') {
         response.writeHead(drone?.groundVisionPort ? 403 : 404).end();
@@ -241,6 +261,10 @@ const server = createServer(async (request, response) => {
     }
     if (request.method !== 'GET') {
       response.writeHead(405, { Allow: 'GET' }).end();
+      return;
+    }
+    if (path === '/api/panel-mode') {
+      response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ competition }));
       return;
     }
     if (path === '/api/fleet') {

@@ -2,5 +2,5 @@
   "name": "obrik-mission-panel",
   "private": true,
   "type": "module",
-  "scripts": { "start": "node server.mjs", "test": "node --test" }
+  "scripts": { "start": "node server.mjs", "start:competition": "node server.mjs --competition", "test": "node --test" }
 }
