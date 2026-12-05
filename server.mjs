@@ -30,6 +30,7 @@ const swarmMonitor = createSwarmMonitor(drones, {
 });
 
 const assets = new Map([
+  ['/real-flight.js', ['real-flight.js', 'text/javascript; charset=utf-8']],
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/rehearsal.js', ['rehearsal.js', 'text/javascript; charset=utf-8']],
@@ -39,6 +40,47 @@ const assets = new Map([
   ['/swarm-status.js', ['swarm-status.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
+
+async function callFlightBridge(drone, action, profile, digest) {
+  const headers = { 'X-Flight-Control': '1' };
+  if (digest) headers['X-Profile-SHA256'] = digest;
+  if (profile) headers['Content-Type'] = 'application/json';
+  const url = `http://127.0.0.1:${drone.groundVisionPort}/solo/${action}`;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: action === 'status' ? 'GET' : 'POST', headers,
+      body: profile ? JSON.stringify(profile) : undefined,
+      signal: AbortSignal.timeout(7000), redirect: 'error',
+    });
+  } catch (error) {
+    const local = `127.0.0.1:${drone.groundVisionPort}`;
+    const reason = error.cause?.code === 'ECONNREFUSED' ?
+      `нет подключения на ${local}. Запустите SSH-туннель и бортовой веб-мост.` :
+      `бортовой веб-мост на ${local} не ответил. Проверьте SSH-туннель и процесс на борту.`;
+    throw new Error(`${drone.name}: ${reason}`, { cause: error });
+  }
+  const result = await response.json().catch(() => {
+    throw new Error(`${drone.name}: мост вернул HTTP ${response.status} без статуса полёта. Проверьте версию бортовых скриптов.`);
+  });
+  if (!response.ok) {
+    const error = new Error(result.message ?? `${drone.name} — ошибка ${response.status}`);
+    error.status = response.status;
+    error.body = result;
+    throw error;
+  }
+  return result;
+}
+let flightGroup;
+if (!competition) {
+  try {
+    const { createFlightGroup } = await import('./flight-group.mjs');
+    flightGroup = createFlightGroup(drones, callFlightBridge);
+    setInterval(() => void flightGroup.tick(), 1000).unref();
+  } catch (error) {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND' || error.url !== new URL('./flight-group.mjs', import.meta.url).href) throw error;
+  }
+}
 
 async function getJson(url, timeout = 2200) {
   try {
@@ -196,6 +238,43 @@ const server = createServer(async (request, response) => {
       return;
     }
     const path = new URL(request.url, 'http://localhost').pathname;
+    const flightAction = /^\/api\/flights\/(status|prepare|start|stop)$/.exec(path)?.[1];
+    if (flightAction) {
+      let code = 200;
+      let body;
+      if (request.headers['x-flight-control'] !== '1' || competition && flightAction !== 'status') {
+        code = 403;
+        body = { message: 'Управление полётом недоступно в этом режиме.' };
+      } else if (request.method !== (flightAction === 'status' ? 'GET' : 'POST')) {
+        code = 405;
+        body = { message: 'Неверный метод запроса.' };
+      } else if (!flightGroup) {
+        code = 503;
+        body = { message: 'Модуль группового управления недоступен.' };
+      } else if (flightAction === 'status') {
+        const available = await Promise.all(drones.filter(drone => drone.groundVisionPort).map(async drone => {
+          try {
+            return { id: drone.id, name: drone.name, status: await callFlightBridge(drone, 'status') };
+          } catch (error) {
+            return { id: drone.id, name: drone.name, status: { state: 'unavailable', message: error.message } };
+          }
+        }));
+        body = { ...flightGroup.snapshot(), drones: available };
+      } else if (flightAction === 'prepare') {
+        try {
+          let data = '';
+          for await (const chunk of request) {
+            data += chunk;
+            if (Buffer.byteLength(data) > 65536) throw new Error('Слишком большой профиль.');
+          }
+          [code, body] = await flightGroup.prepare(JSON.parse(data));
+        } catch (error) { code = 400; body = { message: error.message }; }
+      } else {
+        [code, body] = await flightGroup[flightAction]();
+      }
+      response.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
+      return;
+    }
     const solo = /^\/api\/solo\/([a-z0-9-]+)\/(status|start|stop)$/.exec(path);
     if (solo) {
       const drone = drones.find(candidate => candidate.id === solo[1] && candidate.role === 'Лидер');
@@ -209,6 +288,12 @@ const server = createServer(async (request, response) => {
       } else if (competition) {
         response.writeHead(method === 'GET' ? 200 : 403, { 'Content-Type': 'application/json; charset=utf-8' })
           .end(JSON.stringify({ state: 'blocked', message: 'Зачётный режим: веб только для мониторинга.' }));
+      } else if (solo[2] === 'start' && flightGroup) {
+        const [code, body] = await flightGroup.soloStart(async () => {
+          try { return [202, await callFlightBridge(drone, 'start')]; }
+          catch (error) { return [error.status ?? 502, error.body ?? { message: error.message }]; }
+        });
+        response.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
       } else {
         try {
           const result = await fetch(`http://127.0.0.1:${drone.groundVisionPort}/solo/${solo[2]}`, {

@@ -6,7 +6,7 @@ const corners = [0, 3, 12, 15];
 const perimeter = [[0, 3], [1, 3], [2, 3], [3, 3], [3, 2], [3, 1], [3, 0],
   [2, 0], [1, 0], [0, 0], [0, 1], [0, 2]];
 const storageKey = 'snake-route-editor-v1';
-const profileSpeed = 0.4;
+const profileSpeed = 0.3;
 const profileSeconds = 180;
 const equal = (a, b) => a[0] === b[0] && a[1] === b[1];
 const adjacent = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) === 1;
@@ -37,6 +37,30 @@ export function parseFieldMap(text) {
     throw new Error('Карта должна быть квадратной сеткой 4×4 с одинаковым шагом по X и Y.');
   }
   return { origin, step, nodes, dictionary, frame: 'aruco_map' };
+}
+
+export function buildFlightProfile(field, route, height = 1, speed = profileSpeed) {
+  if (!Number.isFinite(height) || height < 0.3 || height > 2 ||
+      !Number.isFinite(speed) || speed < 0.15 || speed > 0.8) {
+    throw new Error('Проверьте высоту и скорость.');
+  }
+  if (route.length < 4 || route[0] !== route.at(-1)) throw new Error('Замкните маршрут перед загрузкой на борт.');
+  if (new Set(route.slice(0, -1)).size !== route.length - 1 || route.some(id => !field.nodes[id]) ||
+      route.slice(1).some((id, index) => !adjacent(field.nodes[route[index]], field.nodes[id]))) {
+    throw new Error('Маршрут должен проходить через соседние метки без повторных узлов.');
+  }
+  const loop = route.slice(0, -1);
+  const minimumSeconds = Math.ceil(route.length * (Math.max(4, Math.SQRT2 * field.step / speed + 3) + 2.2) + 25);
+  if (minimumSeconds > profileSeconds) throw new Error(`Для круга нужно минимум ${minimumSeconds} с при лимите ${profileSeconds} с.`);
+  return {
+    example: false, droneId: 'drone_31', navigationFrame: field.frame, expectedStartMarker: null,
+    acquireAfterTakeoff: true, startMarkers: Object.fromEntries(loop.map(id => [id, field.nodes[id]])),
+    origin: field.origin, size: [4, 4], step: field.step, height, speed,
+    yaw: 0, holdYaw: true, seconds: profileSeconds, frameSize: [1280, 960],
+    dictionary: field.dictionary, squareBoxes: true, pixelToGround: null,
+    starts: loop.map((id, index) => ({ completeLoop: true,
+      search: [...loop.slice(index), ...loop.slice(0, index), id].map(marker => field.nodes[marker]) })),
+  };
 }
 
 export function mountRouteEditor(ui) {
@@ -92,7 +116,7 @@ export function mountRouteEditor(ui) {
     const exceedsBudget = closed() && minimumSeconds > profileSeconds;
     byId('details').textContent = (route.length
       ? `Старт ${route[0]} · (${pointText(route[0])}) м · участков: ${route.length - 1}`
-      : 'Начните с угловой метки 0, 3, 12 или 15.') +
+      : 'Выберите форму или начните с любой метки.') +
       (exceedsBudget ? `. Для такого круга нужно минимум ${minimumSeconds} с при лимите ${profileSeconds} с.` : '');
     byId('download').disabled = route.length < 2 || exceedsBudget || inputs.some(input => !input.checkValidity());
     byId('undo').disabled = !route.length;
@@ -101,13 +125,12 @@ export function mountRouteEditor(ui) {
       !adjacent(field.nodes[route[0]], field.nodes[route.at(-1)]);
     try { localStorage.setItem(storageKey, JSON.stringify({ field, route })); } catch {}
     draw();
+    window.dispatchEvent(new Event('route-change'));
   }
 
   function append(id) {
     feedback.textContent = '';
-    if (!route.length && !corners.includes(id)) {
-      feedback.textContent = 'Для одиночного сценария начните с одной из угловых меток.';
-    } else if (closed()) {
+    if (closed()) {
       feedback.textContent = 'Маршрут уже замкнут. Уберите последнюю точку, чтобы продолжить.';
     } else if (route.length && !adjacent(field.nodes[route.at(-1)], field.nodes[id])) {
       feedback.textContent = 'Выберите соседнюю метку.';
@@ -176,10 +199,33 @@ export function mountRouteEditor(ui) {
   byId('close').onclick = () => append(route[0]);
   byId('undo').onclick = () => { route.pop(); feedback.textContent = ''; render(); };
   byId('clear').onclick = () => { route = []; feedback.textContent = ''; render(); };
+  byId('preset').onchange = () => {
+    const polygons = {
+      square: [[0, 3], [3, 3], [3, 0], [0, 0], [0, 3]],
+      rectangle: [[0, 3], [3, 3], [3, 1], [0, 1], [0, 3]],
+      diamond: [[1, 2], [2, 1], [1, 0], [0, 1], [1, 2]],
+      trapezoid: [[0, 1], [3, 1], [2, 2], [1, 2], [0, 1]],
+    };
+    const polygon = polygons[byId('preset').value];
+    if (!polygon) return;
+    const points = [polygon[0]];
+    for (let index = 1; index < polygon.length; index++) {
+      let [x, y] = points.at(-1);
+      const [endX, endY] = polygon[index];
+      while (x !== endX || y !== endY) {
+        x += Math.sign(endX - x);
+        y += Math.sign(endY - y);
+        points.push([x, y]);
+      }
+    }
+    route = points.map(point => field.nodes.findIndex(candidate => equal(point, candidate)));
+    feedback.textContent = '';
+    render();
+  };
   byId('download').onclick = () => {
     const profile = {
       example: true, droneId: 'drone_31', navigationFrame: field.frame, expectedStartMarker: route[0],
-      origin: field.origin, size: [4, 4], step: field.step, height: 1.3, speed: profileSpeed,
+      origin: field.origin, size: [4, 4], step: field.step, height: 1, speed: profileSpeed,
       yaw: 0, holdYaw: true, seconds: profileSeconds, frameSize: [1280, 960],
       dictionary: field.dictionary, squareBoxes: true, pixelToGround: null,
       starts: [{ completeLoop: closed(), search: route.map(id => field.nodes[id]) }],
@@ -194,4 +240,8 @@ export function mountRouteEditor(ui) {
   };
   new ResizeObserver(draw).observe(byId('board'));
   showField();
+  return { profile(height, speed) {
+    if (inputs.some(input => !input.checkValidity())) throw new Error('Исправьте параметры карты.');
+    return buildFlightProfile(field, route, height, speed);
+  } };
 }

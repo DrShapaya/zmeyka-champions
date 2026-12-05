@@ -7,9 +7,61 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { parseFieldMap } from '../public/route-editor.js';
+import { buildFlightProfile, parseFieldMap } from '../public/route-editor.js';
+import { createFlightGroup } from '../flight-group.mjs';
 import { classifyExchange } from '../public/swarm-status.js';
 import { createSwarmMonitor } from '../swarm-monitor.mjs';
+
+test('real route profile validates the closed figure and defaults to one meter at 0.3 m/s', () => {
+  const field = { origin: [0, 0], step: 1, frame: 'aruco_map', dictionary: 'DICT_4X4_100',
+    nodes: Array.from({ length: 16 }, (_, id) => [id % 4, Math.floor(id / 4)]) };
+  const profile = buildFlightProfile(field, [0, 1, 5, 4, 0]);
+  assert.equal(profile.height, 1);
+  assert.equal(profile.speed, 0.3);
+  assert.equal(profile.acquireAfterTakeoff, true);
+  assert.deepEqual(profile.starts[1].search, [[1, 0], [1, 1], [0, 1], [0, 0], [1, 0]]);
+  assert.throws(() => buildFlightProfile(field, [0, 1, 5]), /Замкните/);
+});
+
+test('group starts one board at a time and waits for confirmed touchdown', async () => {
+  const drones = [31, 32].map(boardId => ({ id: `b${boardId}`, name: `Board ${boardId}`, boardId,
+    groundVisionPort: 18000 + boardId }));
+  const reports = new Map();
+  const started = [];
+  const digest = 'a'.repeat(64);
+  let linkLost = false;
+  const group = createFlightGroup(drones, async (drone, action, profile, expected) => {
+    if (action === 'profile') {
+      assert.equal(profile.droneId, `drone_${drone.boardId}`);
+      reports.set(drone.id, { state: 'ready', profileDigest: digest });
+      return { profileDigest: digest };
+    }
+    if (action === 'start') {
+      assert.equal(expected, digest);
+      started.push(drone.id);
+      reports.set(drone.id, { state: 'running' });
+      if (linkLost) throw new Error('timeout after sending');
+      return { state: 'running' };
+    }
+    return reports.get(drone.id);
+  });
+  assert.equal((await group.prepare({ ids: ['b31', 'b32'], profile: { acquireAfterTakeoff: true } }))[0], 200);
+  assert.equal((await group.soloStart(() => assert.fail('legacy start blocked')))[0], 409);
+  linkLost = true;
+  assert.equal((await group.start())[0], 502);
+  assert.equal(group.snapshot().activeId, 'b31');
+  assert.equal((await group.start())[0], 409);
+  reports.set('b31', { state: 'finished', code: 0, landed: false });
+  await group.tick();
+  assert.equal(group.snapshot().activeId, 'b31');
+  reports.set('b31', { state: 'finished', code: 0, landed: true });
+  await group.tick();
+  assert.deepEqual(started, ['b31']);
+  assert.equal(group.snapshot().nextId, 'b32');
+  linkLost = false;
+  assert.equal((await group.start())[0], 202);
+  assert.deepEqual(started, ['b31', 'b32']);
+});
 
 test('swarm reports use live board data and ESP-NOW peer distances', () => {
   const leader = { id: 'leader', boardId: 31, host: '192.0.2.31', role: 'Лидер' };
@@ -107,6 +159,8 @@ test('panel proxies camera and flight status through a loopback bridge', { timeo
   const base = /http:\/\/127\.0\.0\.1:\d+/.exec(line)?.[0];
   assert.ok(base);
   const headers = { 'X-Flight-Control': '1' };
+  assert.equal((await fetch(base + '/real-flight.js')).status, 200);
+  assert.equal((await fetch(base + '/api/flights/start', { method: 'POST', headers })).status, 409);
   const action = '/api/solo/test-31/start';
   assert.equal((await fetch(base + action, { method: 'POST' })).status, 403);
   assert.equal((await fetch(base + action, { method: 'POST', headers: { ...headers, Origin: 'http://example.test' } })).status, 403);

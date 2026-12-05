@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "onboard"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "onboard" / "swarm"))
 from ground_vision import build_detector  # noqa: E402
 from solo_mission import run_mission, validate  # noqa: E402
 from solo_web import SoloPanel  # noqa: E402
@@ -24,6 +25,15 @@ FIELD = {
     "dictionary": "DICT_4X4_50", "colors": ["red=ff0000", "yellow=ffff00"],
     "starts": [{"search": [[0, 0], [1, 0], [2, 0], [2, 1]],
                 "figures": {"3": [[0, 0], [1, 0], [2, 0], [2, 1], [1, 1], [0, 1], [0, 0]]}}],
+}
+
+LOOP = [[0, 0], [1, 0], [2, 0], [3, 0], [3, 1], [3, 2], [3, 3], [2, 3],
+        [2, 2], [2, 1], [1, 1], [1, 2], [1, 3], [0, 3], [0, 2], [0, 1]]
+AIRBORNE_FIELD = {
+    **FIELD, "navigationFrame": "aruco_map", "acquireAfterTakeoff": True, "holdYaw": True,
+    "origin": [-1.5, -1.5], "speed": 0.3, "height": 1, "seconds": 180,
+    "startMarkers": {str(i): point for i, point in enumerate(LOOP)},
+    "starts": [{"completeLoop": True, "search": LOOP[i:] + LOOP[:i + 1]} for i in range(len(LOOP))],
 }
 
 
@@ -50,8 +60,10 @@ class FakeDrone:
         self.now += min(kwargs["timeout"], self.simulated_move_time)
         if self.reject == len(self.moves):
             return False
-        for axis in ("x", "y", "z", "yaw"):
-            setattr(self.pose, axis, kwargs[axis])
+        for axis in ("x", "y", "z"):
+            setattr(self.pose, axis, kwargs[axis] + (getattr(self.pose, axis) if kwargs["frame_id"] == "body" else 0))
+        if "yaw" in kwargs:
+            self.pose.yaw = kwargs["yaw"]
         self.pose.armed = True
         return None
 
@@ -192,16 +204,17 @@ class SoloMissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "полный круг"):
             validate(settings)
 
-    def test_expected_start_marker_is_checked_before_arming(self):
+    def test_mismatched_expected_marker_lands_after_body_takeoff(self):
         settings = copy.deepcopy(FIELD)
         settings.update(expectedStartMarker=0)
         settings["starts"][0].pop("figures")
         self.config = validate(settings)
-        drone = FakeDrone([frame(marker=True)] * 4)
-        with self.assertRaisesRegex(RuntimeError, "До взлёта"):
-            self.execute(drone)
-        self.assertEqual(drone.moves, [])
-        self.assertEqual(drone.landings, 0)
+        drone = FakeDrone([frame(marker=True)] * 50)
+        with self.assertRaisesRegex(RuntimeError, "метка"):
+            run_mission(drone, self.config, self.detect, lambda state: None, clock=lambda: drone.now,
+                        sleep=lambda seconds: setattr(drone, "now", drone.now + seconds))
+        self.assertEqual([move["frame_id"] for move in drone.moves], ["body"])
+        self.assertEqual(drone.landings, 1)
 
     def test_closed_route_finishes_at_start_even_if_both_boxes_are_found_early(self):
         settings = copy.deepcopy(FIELD)
@@ -218,7 +231,8 @@ class SoloMissionTests(unittest.TestCase):
         result = run_mission(drone, validate(settings), detect, lambda state: None, clock=lambda: drone.now)
         self.assertEqual([(move["x"], move["y"]) for move in drone.moves],
                          [(x * settings["step"], y * settings["step"]) for x, y in points])
-        self.assertTrue(all(move["yaw"] == 0.4 for move in drone.moves))
+        self.assertNotIn("yaw", drone.moves[0])
+        self.assertTrue(all(move["yaw"] == 0.4 for move in drone.moves[1:]))
         self.assertEqual(len(result["boxObservations"]), 2)
         self.assertEqual(drone.landings, 1)
 
@@ -232,6 +246,39 @@ class SoloMissionTests(unittest.TestCase):
 
 
 class SoloPanelTests(unittest.TestCase):
+    def test_profile_upload_is_atomic_and_refused_during_flight(self):
+        settings = copy.deepcopy(FIELD)
+        settings["expectedStartMarker"] = 0
+        settings["starts"][0].pop("figures")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profile.json"
+            path.write_text(json.dumps(settings), encoding="utf-8")
+            panel = SoloPanel(path)
+            original = path.read_bytes()
+            self.assertEqual(panel.configure({**settings, "height": 99})[1], 400)
+            self.assertEqual(path.read_bytes(), original)
+            updated = {**settings, "height": 1.0}
+            result, code = panel.configure(updated)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["height"], 1)
+            self.assertEqual(panel.status()["profileDigest"], result["profileDigest"])
+            self.assertEqual(panel.start("obsolete")[1], 409)
+            panel.process = SimpleNamespace(poll=lambda: None)
+            self.assertEqual(panel.configure(settings)[1], 409)
+            self.assertEqual(len(list(Path(folder).glob('*.json'))), 1)
+
+    def test_airborne_acquisition_accepts_px4_readiness_without_ground_camera_or_battery(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        profile = Path(folder.name) / "route.json"
+        panel = SoloPanel(profile)
+        self.assertEqual(panel.configure(AIRBORNE_FIELD)[1], 200)
+        for key, value in {"disarmed": True, "checks_pass": True}.items():
+            panel.observe(key, value)
+        self.assertEqual(panel.status()["state"], "ready")
+        panel.observe("checks_pass", False)
+        self.assertEqual(panel.start()[1], 409)
+
     def test_bridge_checks_profile_and_live_telemetry_before_start(self):
         settings = copy.deepcopy(FIELD)
         settings.update(expectedStartMarker=0)
@@ -243,14 +290,14 @@ class SoloPanelTests(unittest.TestCase):
             self.assertEqual(panel.start()[1], 409)
             for key, value in {
                 "disarmed": True, "checks_pass": True, "battery": .7,
-                "local_valid": True, "pose": ("map", 0, 0), "marker": 0,
+                "local_valid": True, "heading_valid": True, "camera_ready": True,
             }.items():
                 panel.observe(key, value)
             self.assertEqual(panel.status()["state"], "ready")
             panel.observe("marker", 1)
-            self.assertEqual(panel.start()[1], 409)
-            panel.observe("marker", 0)
-            with patch("solo_web.subprocess.Popen") as launch, patch("solo_web.Path.open"):
+            self.assertEqual(panel.status()["state"], "ready")
+            with patch("solo_web.subprocess.Popen") as launch, patch("solo_web.Path.open"), \
+                    patch("solo_web.Path.read_text", side_effect=FileNotFoundError):
                 launch.return_value.poll.return_value = None
                 self.assertEqual(panel.start()[1], 202)
                 self.assertEqual(panel.start()[1], 409)
@@ -262,6 +309,96 @@ class SoloPanelTests(unittest.TestCase):
             result = subprocess.run([sys.executable, command[2], str(profile),
                                      "--profile-sha256", command[-1]], capture_output=True)
             self.assertEqual(result.returncode, 2)
+
+
+class AirborneStartTests(unittest.TestCase):
+    def setUp(self):
+        self.config = validate(AIRBORNE_FIELD)
+        self.config["imageShape"] = (240, 320, 3)
+
+    def run_start(self, marker, *, seen=None, fresh=True, offset=0):
+        config = self.config
+        node = config["startMarkers"][marker]
+        x, y = [origin + index * config["step"] for origin, index in zip(config["origin"], node)]
+
+        class Drone(FakeDrone):
+            def __init__(self):
+                super().__init__([frame()] * 100)
+                self.local = SimpleNamespace(armed=False, x=.25, y=-.4, z=.38, yaw=.2)
+                self.route = SimpleNamespace(armed=False, x=x + offset, y=y, z=0, yaw=0)
+
+            def get_telemetry(self, frame_id, **kwargs):
+                return self.local if frame_id == "map" else self.route
+
+            def read_numpy(self, **kwargs):
+                if not self.moves:
+                    raise AssertionError("The camera must first be read after takeoff")
+                return super().read_numpy(**kwargs)
+
+            def navigate_wait(self, **kwargs):
+                if kwargs["frame_id"] == "body":
+                    self.moves.append(kwargs)
+                    self.local.x += kwargs["x"]
+                    self.local.y += kwargs["y"]
+                    self.local.z += kwargs["z"]
+                    self.route.z = kwargs["z"]
+                    self.route.armed = self.local.armed = True
+                    return
+                self.pose = self.route
+                return super().navigate_wait(**kwargs)
+
+            def land(self, **kwargs):
+                self.landings += 1
+                self.local.z = .38
+                self.route.z = 0
+                self.local.armed = self.route.armed = False
+
+        drone = Drone()
+
+        def detect(_image):
+            self.assertTrue(drone.moves, "Recognition must follow takeoff")
+            return {"markers": [{"id": marker if seen is None else seen}],
+                    "boxes": [], "observedAt": "sample"}
+
+        self.drone = drone
+        return run_mission(drone, config, detect, lambda state: None, clock=lambda: drone.now,
+                           sleep=lambda seconds: setattr(drone, "now", drone.now + seconds),
+                           route_pose_fresh=lambda since=None: fresh)
+
+    def test_all_sixteen_starts_lift_vertically_and_complete_perimeter(self):
+        perimeter = set(self.config["plans"][0]["search"][:-1])
+        for marker in range(16):
+            with self.subTest(marker=marker):
+                result = self.run_start(marker)
+                moves = self.drone.moves
+                self.assertEqual((moves[0]["x"], moves[0]["y"], moves[0]["z"]), (0, 0, 1))
+                self.assertEqual(moves[0]["frame_id"], "body")
+                self.assertEqual(moves[0]["speed"], 0.3)
+                self.assertTrue(all(move["frame_id"] == "aruco_map" for move in moves[1:]))
+                self.assertEqual(sum(move["auto_arm"] for move in moves), 1)
+                visited = {(round((move["x"] + 1.5) / self.config["step"]),
+                            round((move["y"] + 1.5) / self.config["step"])) for move in moves[1:]}
+                self.assertTrue(perimeter <= visited)
+                self.assertEqual(result["markerId"], marker)
+                self.assertEqual(self.drone.landings, 1)
+
+    def test_unknown_marker_lands_before_horizontal_motion(self):
+        with self.assertRaisesRegex(RuntimeError, "метка"):
+            self.run_start(0, seen=42)
+        self.assertEqual(len(self.drone.moves), 1)
+        self.assertEqual(self.drone.landings, 1)
+
+    def test_missing_localization_lands_before_horizontal_motion(self):
+        with self.assertRaisesRegex(RuntimeError, "позиции ArUco"):
+            self.run_start(0, fresh=False)
+        self.assertEqual(len(self.drone.moves), 1)
+        self.assertEqual(self.drone.landings, 1)
+
+    def test_missing_map_coordinates_lands_before_horizontal_motion(self):
+        with self.assertRaisesRegex(RuntimeError, "не вернул координаты"):
+            self.run_start(3, offset=float("nan"))
+        self.assertEqual(len(self.drone.moves), 1)
+        self.assertEqual(self.drone.landings, 1)
 
 
 if __name__ == "__main__":

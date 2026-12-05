@@ -90,7 +90,7 @@
             <button type="button" class="tool-button" id="judge-view" aria-pressed="false" hidden>Экран эксперта</button>
           </div>
           <div class="mission-controls" id="solo-controls" hidden>
-            <button type="button" class="launch" id="solo-start" disabled>Запустить одиночный полёт</button>
+            <button type="button" class="launch" id="solo-start">Настроить реальный полёт</button>
             <button type="button" class="stop" id="solo-stop" disabled>Прервать и запросить посадку</button>
             <p class="muted control-message" id="solo-status" role="status">Проверяем готовность борта…</p>
           </div>
@@ -160,6 +160,7 @@
           </div>
           <p class="route-sequence" id="route-sequence"></p>
           <div class="route-actions">
+            <label>Форма маршрута <select id="route-preset"><option value="">Нарисовать вручную</option><option value="square">Периметр / квадрат</option><option value="rectangle">Прямоугольник</option><option value="diamond">Ромб</option><option value="trapezoid">Трапеция</option></select></label>
             <button type="button" class="tool-button" id="route-perimeter">Периметр</button>
             <button type="button" class="tool-button" id="route-close">Замкнуть</button>
             <button type="button" class="tool-button" id="route-undo">Убрать точку</button>
@@ -180,6 +181,23 @@
           <p id="route-details" class="muted"></p>
           <button type="button" class="tool-button" id="route-download">Скачать профиль маршрута</button>
           <p class="muted" id="route-feedback" role="status"></p>
+          <div id="real-flight-controls" hidden>
+            <h3>Реальный полёт</h3>
+            <label>Количество аппаратов <select id="real-count"><option value="1">Один</option><option value="2">Два</option><option value="3">Три</option></select></label>
+            <div id="real-drones" role="group" aria-label="Участники реального полёта"></div>
+            <div class="route-fields">
+              <label>Высота подъёма, м <input id="real-height" type="number" min="0.3" max="2" step="0.1" value="1" required></label>
+              <label>Скорость, м/с <input id="real-speed" type="number" min="0.15" max="0.8" step="0.05" value="0.3" required></label>
+            </div>
+            <p class="muted">Аппараты проходят маршрут по очереди. Каждый старт подтверждается отдельно. После вертикального подъёма камера подтверждает метку и позицию ArUco.</p>
+            <div class="mission-controls">
+              <button type="button" class="tool-button" id="real-prepare" disabled>Загрузить маршрут на борт</button>
+              <button type="button" class="launch" id="real-start" disabled>Запустить реальный полёт</button>
+              <button type="button" class="stop" id="real-stop" disabled>Запросить посадку</button>
+            </div>
+            <p id="real-status" class="muted" role="status"></p>
+            <ul id="real-results"></ul>
+          </div>
         </div>
       </div>
     </section>

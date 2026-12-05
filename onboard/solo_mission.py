@@ -57,6 +57,10 @@ def validate(raw):
     navigation_frame = raw.get("navigationFrame", "map")
     if navigation_frame not in ("map", "aruco_map"):
         raise ValueError("Система координат должна быть map или aruco_map")
+    acquire_after_takeoff = raw.get("acquireAfterTakeoff", expected_marker is not None)
+    if type(acquire_after_takeoff) is not bool:
+        raise ValueError("acquireAfterTakeoff должен быть логическим значением")
+    start_markers = {int(key): pair(value, integer=True) for key, value in raw.get("startMarkers", {}).items()}
     plans = []
     for spec in raw["starts"]:
         search = route(spec["search"])
@@ -76,6 +80,14 @@ def validate(raw):
         plans.append({"search": search, "figures": figures, "completeLoop": complete_loop})
     if not plans or len({plan["search"][0] for plan in plans}) != len(plans):
         raise ValueError("Нужны уникальные стартовые точки")
+    if acquire_after_takeoff and expected_marker is not None and not start_markers and len(plans) == 1:
+        start_markers[expected_marker] = plans[0]["search"][0]
+    if acquire_after_takeoff and (not start_markers
+        or (expected_marker is not None and set(start_markers) != {expected_marker})
+        or set(start_markers.values()) != {plan["search"][0] for plan in plans}
+        or len(set(start_markers.values())) != len(start_markers)
+        or any(marker < 0 for marker in start_markers)):
+        raise ValueError("Для чтения после взлёта нужны соответствия меток всем стартовым узлам")
     square_boxes = raw.get("squareBoxes", False)
     if type(square_boxes) is not bool:
         raise ValueError("squareBoxes должен быть логическим значением")
@@ -115,6 +127,7 @@ def validate(raw):
         "navigationFrame": navigation_frame, "expectedStartMarker": expected_marker,
         "markerFigures": marker_figures,
         "squareBoxes": square_boxes, "holdYaw": hold_yaw,
+        "acquireAfterTakeoff": acquire_after_takeoff, "startMarkers": start_markers,
     }
 
 
@@ -145,7 +158,8 @@ def mission_detector(config):
     return detect
 
 
-def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=time.sleep):
+def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=time.sleep,
+                route_pose_fresh=lambda since=None: True):
     control = dronesdk.control
     phase = {"runId": uuid.uuid4().hex, "phase": "Проверка", "markerId": None,
              "chain": [31], "boxes": [], "boxObservations": [], "distances": []}
@@ -154,14 +168,16 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
     navigation_frame = config["navigationFrame"]
     marker_figures = config["markerFigures"]
     expected_marker = config["expectedStartMarker"]
-    start = control.get_telemetry(frame_id=navigation_frame)
+    airborne_acquisition = config["acquireAfterTakeoff"]
+    takeoff_frame = "map" if airborne_acquisition else navigation_frame
+    start = control.get_telemetry(frame_id=takeoff_frame)
     if getattr(start, "armed", None) is not False or not all(
         math.isfinite(getattr(start, axis, math.nan)) for axis in ("x", "y", "z")
     ):
-        raise RuntimeError(f"Нужна корректная поза в {navigation_frame} и разоружённый аппарат")
+        raise RuntimeError(f"Нужна корректная поза в {takeoff_frame} и разоружённый аппарат")
     plan = min(config["plans"], key=lambda item: math.dist((start.x, start.y), world(config, item["search"][0])))
     takeoff_xy = world(config, plan["search"][0])
-    if math.dist((start.x, start.y), takeoff_xy) > tolerance:
+    if not airborne_acquisition and math.dist((start.x, start.y), takeoff_xy) > tolerance:
         raise RuntimeError("Аппарат не находится на настроенном стартовом узле")
     start_z = start.z
     z = start_z + config["height"]
@@ -173,10 +189,10 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
             return dronesdk.image.take_picture(timeout=timeout)
         return dronesdk.camera.read_numpy(encoding="bgr8", timeout=timeout)
 
-    # Validate that the camera is readable before issuing any flight command.
-    frame = read_image(timeout=1.0)
-    if frame is None or frame.shape != config["imageShape"]:
-        raise RuntimeError("Камера должна вернуть BGR-кадр размера, указанного в frameSize")
+    if not airborne_acquisition:
+        frame = read_image(timeout=1.0)
+        if frame is None or frame.shape != config["imageShape"]:
+            raise RuntimeError("Камера должна вернуть BGR-кадр размера, указанного в frameSize")
 
     end = clock() + config["seconds"]
     move_timeout = max(4.0, math.sqrt(2) * config["step"] / config["speed"] + 3.0)
@@ -190,20 +206,23 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
         if result is False or getattr(result, "success", True) is False:
             raise RuntimeError("Контроллер отклонил посадку")
         deadline = clock() + 12.0
-        pose = control.get_telemetry(frame_id=navigation_frame)
+        pose = control.get_telemetry(frame_id=takeoff_frame)
         while getattr(pose, "armed", None) is True and clock() < deadline:
             sleep(0.2)
-            pose = control.get_telemetry(frame_id=navigation_frame)
+            pose = control.get_telemetry(frame_id=takeoff_frame)
         if getattr(pose, "armed", None) is not False or not math.isfinite(
             getattr(pose, "z", math.nan)
         ) or abs(pose.z - start_z) > 0.15:
             raise RuntimeError("Посадка не подтверждена высотой и разоружением")
+        phase["landed"] = True
 
     def update(name):
         phase["phase"] = name
         publish(phase)
 
     def move(point, arm=False):
+        if airborne_acquisition and not route_pose_fresh():
+            raise RuntimeError("Потеряна свежая позиция ArUco перед перелётом")
         remaining = end - clock()
         if remaining <= 0.5:
             raise TimeoutError("Исчерпан бюджет времени миссии")
@@ -221,7 +240,7 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
             raise RuntimeError(f"Достижение узла {point} не подтверждено")
         return pose
 
-    def observe(deadline):
+    def observe(deadline, strict=True):
         markers, colors = Counter(), Counter()
         samples = {}
         valid = 0
@@ -234,12 +253,13 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
                 continue
             valid += 1
             result = detect(image)
-            markers.update({item["id"] for item in result["markers"] if item["id"] in marker_figures})
+            allowed = config["startMarkers"] if airborne_acquisition else marker_figures
+            markers.update({item["id"] for item in result["markers"] if item["id"] in allowed})
             by_color = {item["color"]: item for item in result["boxes"]}
             colors.update(by_color.keys())
             for name, item in by_color.items():
                 samples.setdefault(name, []).append({**item, "detectedAt": result["observedAt"]})
-        if valid < 2:
+        if valid < 2 and strict:
             raise RuntimeError("Камера не вернула два кадра для подтверждения")
         return [marker for marker, votes in markers.items() if votes >= 2], {
             color: samples[color][-1] for color, votes in colors.items() if votes >= 2
@@ -269,20 +289,54 @@ def run_mission(dronesdk, config, detect, publish, clock=time.monotonic, sleep=t
 
     attempted_arm = False
     try:
-        if expected_marker is not None:
+        if expected_marker is not None and not airborne_acquisition:
             markers, _ = observe(clock() + 2.2)
             if markers != [expected_marker]:
                 raise RuntimeError(f"До взлёта не подтверждена стартовая метка {expected_marker}: {markers}")
         update("Взлёт")
         attempted_arm = True
-        pose = move(visited[0], arm=True)
+        if airborne_acquisition:
+            result = control.navigate_wait(
+                x=0.0, y=0.0, z=config["height"], speed=config["speed"],
+                frame_id="body", auto_arm=True, tolerance=tolerance,
+                timeout=max(move_timeout, config["height"] / config["speed"] + 3.0),
+            )
+            if result is False or getattr(result, "success", True) is False:
+                raise RuntimeError("Контроллер отклонил вертикальный взлёт")
+            lifted = control.get_telemetry(frame_id=takeoff_frame)
+            if not all(math.isfinite(getattr(lifted, axis, math.nan)) for axis in ("x", "y", "z")) or math.dist(
+                (lifted.x, lifted.y, lifted.z), (start.x, start.y, z)
+            ) > tolerance * 1.5:
+                raise RuntimeError("Вертикальный взлёт не подтверждён локальной позицией")
+        else:
+            pose = move(visited[0], arm=True)
+        lifted_at = clock()
         update("Считывание ArUco")
-        markers, hits = observe(min(end - return_reserve, clock() + 2.2))
+        markers, hits = observe(min(end - return_reserve, clock() + 2.2), strict=not airborne_acquisition)
+        if airborne_acquisition:
+            acquisition_deadline = min(end - return_reserve, clock() + 6.0)
+            while (len(markers) != 1 or not route_pose_fresh(lifted_at)) and clock() < acquisition_deadline:
+                sleep(0.1)
+                markers, hits = observe(acquisition_deadline, strict=False)
+            if not route_pose_fresh(lifted_at):
+                raise RuntimeError("После подъёма нет свежей позиции ArUco")
         if len(markers) != 1 or (expected_marker is not None and markers != [expected_marker]):
             raise RuntimeError(f"Стартовая метка неоднозначна: {markers}")
         marker = markers[0]
+        if airborne_acquisition:
+            start_node = config["startMarkers"][marker]
+            plan = next(item for item in config["plans"] if item["search"][0] == start_node)
+            pose = control.get_telemetry(frame_id=navigation_frame)
+            if not all(math.isfinite(getattr(pose, axis, math.nan)) for axis in ("x", "y", "z")):
+                raise RuntimeError("После взлёта SDK не вернул координаты в системе маршрута")
+            z = pose.z
+            if config["holdYaw"]:
+                mission_yaw = getattr(pose, "yaw", math.nan)
+                if not math.isfinite(mission_yaw):
+                    raise RuntimeError("Курс в системе координат маршрута не подтверждён")
+            visited = [start_node]
         phase["markerId"] = marker
-        print(f"Стартовый ArUco: ID {marker} · {marker_figures[marker]}", flush=True)
+        print(f"Стартовый ArUco: ID {marker} · {marker_figures.get(marker, 'узел карты')}", flush=True)
         update("Поиск ящиков")
         log_boxes(hits, pose)
         for index, point in enumerate(plan["search"][1:], 1):
@@ -331,6 +385,7 @@ def main():
     parser.add_argument("config", type=Path)
     parser.add_argument("--flight", action="store_true", help="Разрешить полёт после допуска эксперта")
     parser.add_argument("--profile-sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--pose-topic", default="/aruco/loc/pose_cov")
     parser.add_argument("--log", type=Path, help="Сохранить состояния миссии в отдельный JSONL")
     args = parser.parse_args()
     try:
@@ -358,6 +413,8 @@ def main():
     from rclpy.qos import qos_profile_sensor_data
     import sverk_interfaces
     from std_msgs.msg import String
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from rclpy.executors import SingleThreadedExecutor
 
     with ExitStack() as stack:
         log = stack.enter_context(args.log.open("x", encoding="utf-8")) if args.log else None
@@ -366,12 +423,33 @@ def main():
         stack.callback(context.try_shutdown)
         node = rclpy.create_node("snake_solo_monitor", context=context)
         stack.callback(node.destroy_node)
+        executor = SingleThreadedExecutor(context=context)
+        executor.add_node(node)
+        stack.callback(executor.shutdown)
         publisher = node.create_publisher(String, "/mission/monitor", qos_profile_sensor_data)
         latest = "{}"
+        last_pose = None
+
+        def observe_pose(message):
+            nonlocal last_pose
+            point = message.pose.pose.position
+            if message.header.frame_id == config["navigationFrame"] and all(
+                math.isfinite(value) for value in (point.x, point.y, point.z)
+            ):
+                last_pose = time.monotonic()
+
+        node.create_subscription(PoseWithCovarianceStamped, args.pose_topic,
+                                 observe_pose, qos_profile_sensor_data)
+
+        def route_pose_fresh(since=None):
+            stamp = last_pose
+            return (stamp is not None and time.monotonic() - stamp <= 2.0
+                    and (since is None or stamp >= since))
         stop = threading.Event()
 
         def telemetry_loop():
             while not stop.wait(0.25):
+                executor.spin_once(timeout_sec=0.01)
                 publisher.publish(String(data=latest))
 
         worker = threading.Thread(target=telemetry_loop, daemon=True)
@@ -399,7 +477,7 @@ def main():
         previous_handler = signal.signal(signal.SIGINT, abort)
         stack.callback(signal.signal, signal.SIGINT, previous_handler)
         try:
-            run_mission(drone, config, detect, publish)
+            run_mission(drone, config, detect, publish, route_pose_fresh=route_pose_fresh)
         finally:
             time.sleep(1.0)
 

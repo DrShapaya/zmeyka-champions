@@ -409,6 +409,7 @@ function renderControls() {
 
 function renderMode() {
   const demo = mode === 'demo';
+  realFlight?.setEnabled(!demo && !competition && !document.body.classList.contains('judge-view'));
   ui['demo-mode'].setAttribute('aria-pressed', demo);
   ui['live-mode'].setAttribute('aria-pressed', !demo);
   ui['mode-note'].textContent = demo ? 'Учебный полигон · лидер №31' : 'Команда «Чемпионы» · Обрик №31';
@@ -516,8 +517,7 @@ function soloLeader() {
 
 function renderSoloStatus() {
   ui['solo-status'].textContent = soloStatus?.message ?? 'Ожидаем статус полёта с борта.';
-  ui['solo-start'].disabled = soloPending || !['ready', 'finished'].includes(soloStatus?.state) ||
-    (soloStatus.state === 'finished' && !soloStatus.ready);
+  ui['solo-start'].disabled = competition;
   ui['solo-stop'].disabled = soloPending || !['running', 'uncertain'].includes(soloStatus?.state);
   renderBoardStatus();
 }
@@ -559,8 +559,7 @@ async function updateSolo(action = 'status') {
 }
 
 ui['solo-start'].onclick = () => {
-  const label = 'Подтвердите запуск. Полётная зона свободна, эксперт разрешил полёт, пилот держит пульт.';
-  if (confirm(label)) void updateSolo('start');
+  location.hash = 'route-section';
 };
 ui['solo-stop'].onclick = () => void updateSolo('stop');
 
@@ -1065,6 +1064,7 @@ function setJudgeView(enabled) {
   ui['judge-view'].setAttribute('aria-pressed', enabled);
   ui['judge-view'].textContent = enabled ? 'Вернуть стенд' : 'Экран эксперта';
   ui['solo-controls'].hidden = enabled || competition || mode !== 'live';
+  realFlight?.setEnabled(!enabled && !competition && mode === 'live');
   if (mode === 'live') {
     ui['fleet-note'].textContent = enabled ? 'Актуальные координаты с борта' : 'ROS, полётный контроллер и питание';
     renderFleet();
@@ -1126,7 +1126,8 @@ ui['zoom-in'].onclick = () => { zoom = Math.min(2.25, zoom + .25); drawMap(); };
 ui['zoom-out'].onclick = () => { zoom = Math.max(.75, zoom - .25); drawMap(); };
 ui['zoom-reset'].onclick = () => { zoom = 1; drawMap(); };
 new ResizeObserver(drawMap).observe(ui.map);
-mountRouteEditor(ui);
+const routeEditor = mountRouteEditor(ui);
+let realFlight;
 renderSection();
 setInterval(pollLive, 3000);
 try {
@@ -1135,6 +1136,15 @@ try {
   ({ competition } = await response.json());
 } catch {
   competition = true;
+}
+ui['real-flight-controls'].hidden = true;
+if (!competition) {
+  try {
+    const { mountRealFlight } = await import('./real-flight.js');
+    realFlight = mountRealFlight(ui, routeEditor);
+  } catch (error) {
+    console.warn('Модуль группового управления недоступен.', error);
+  }
 }
 renderMode();
 if (competition) {

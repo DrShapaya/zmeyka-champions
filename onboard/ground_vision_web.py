@@ -27,7 +27,7 @@ def main():
     import cv2
     from cv_bridge import CvBridge, CvBridgeError
     from geometry_msgs.msg import PoseWithCovarianceStamped
-    from px4_msgs.msg import BatteryStatus, VehicleLocalPosition, VehicleStatus
+    from px4_msgs.msg import BatteryStatus, VehicleLandDetected, VehicleLocalPosition, VehicleStatus
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.qos import qos_profile_sensor_data
@@ -38,7 +38,7 @@ def main():
 
     detector = BoxDetector()
     bridge = CvBridge()
-    solo = SoloPanel(options.solo_config.resolve() if options.solo_config else None)
+    solo = SoloPanel(options.solo_config.resolve() if options.solo_config else None, options.pose_topic)
     votes = deque(maxlen=config.BOX_VOTE_WINDOW)
     found = set()
     markers = {}
@@ -76,17 +76,19 @@ def main():
             return
         with lock:
             images["snapshot"] = (now, raw)
-        if run is None and solo.route is None:
+        route = solo.route
+        if run is None and route is None:
             return
 
-        if solo.route is not None:
+        if route is not None and not route["airborne_acquisition"]:
+            camera_ready = frame.shape == route["image_shape"]
             corner_ids = set()
-            if frame.shape == solo.route["image_shape"]:
+            if camera_ready:
                 corner_ids = {
-                    marker.marker_id for marker in detect_all_aruco_markers(frame, [solo.route["dictionary"]])
+                    marker.marker_id for marker in detect_all_aruco_markers(frame, [route["dictionary"]])
                     if marker.figure_name
                 }
-            solo.observe("marker", next(iter(corner_ids)) if len(corner_ids) == 1 else None)
+            solo.observe_camera(route, next(iter(corner_ids)) if len(corner_ids) == 1 else None)
         if run is None:
             return
         aruco = detect_all_aruco_markers(frame)
@@ -129,10 +131,27 @@ def main():
 
         def do_POST(self):
             nonlocal deadline, result
+            if self.path == "/solo/profile":
+                if not self.flight_authorized():
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 65536:
+                        raise ValueError("Профиль должен занимать от 1 до 65536 байт")
+                    raw = json.loads(self.rfile.read(size))
+                    if not isinstance(raw, dict):
+                        raise ValueError("Нужен JSON-объект профиля")
+                    body, code = solo.configure(raw)
+                except (ValueError, TypeError) as error:
+                    body, code = {"message": str(error)}, 400
+                self.send_json(body, code)
+                return
             if self.path in ("/solo/start", "/solo/stop"):
                 if self.flight_authorized():
-                    action = solo.start if self.path == "/solo/start" else solo.stop
-                    body, code = action()
+                    if self.path == "/solo/start":
+                        body, code = solo.start(self.headers.get("X-Profile-SHA256"))
+                    else:
+                        body, code = solo.stop()
                     self.send_json(body, code)
                 return
             if self.path != "/check":
@@ -211,7 +230,7 @@ def main():
     rclpy.init()
     node = rclpy.create_node("team_ground_vision_web")
     node.create_subscription(Image, options.camera_topic, on_image, qos_profile_sensor_data)
-    if solo.route is not None:
+    if solo.profile is not None:
         def position(message):
             point = message.pose.pose.position
             solo.observe("pose", (message.header.frame_id, point.x, point.y))
@@ -222,10 +241,17 @@ def main():
 
         node.create_subscription(PoseWithCovarianceStamped, options.pose_topic, position, qos_profile_sensor_data)
         node.create_subscription(VehicleStatus, "/fmu/out/vehicle_status", vehicle, qos_profile_sensor_data)
+        node.create_subscription(VehicleLandDetected, "/fmu/out/vehicle_land_detected",
+                                 lambda msg: solo.observe("landed", msg.landed), qos_profile_sensor_data)
         node.create_subscription(BatteryStatus, "/fmu/out/battery_status",
                                  lambda msg: solo.observe("battery", float(msg.remaining)), qos_profile_sensor_data)
+        def local_position(message):
+            solo.observe("local_valid", message.xy_valid and message.z_valid)
+            if message.z_valid:
+                solo.observe("local_z", float(message.z))
+
         node.create_subscription(VehicleLocalPosition, "/fmu/out/vehicle_local_position",
-                                 lambda msg: solo.observe("local_valid", msg.xy_valid and msg.z_valid), qos_profile_sensor_data)
+                                 local_position, qos_profile_sensor_data)
     node.create_timer(0.25, finish_check)
     try:
         with ThreadingHTTPServer(("127.0.0.1", options.port), Handler) as server:
