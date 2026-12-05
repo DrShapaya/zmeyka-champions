@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Змейка — монитор миссии</title>
+<style>
+  body { margin: 0; background: #f0f3f8; color: #142238; font: 16px system-ui, sans-serif }
+  main { max-width: 900px; margin: auto; padding: 2rem 1rem }
+  h1 { font-size: 2rem; margin: 0 0 .4rem }
+  #mode { color: #455671; margin: 0 0 1.5rem }
+  .layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(240px, 2fr); gap: 1.5rem }
+  svg { display: block; width: 100%; background: #fff; border-radius: 12px }
+  dl { margin: 0; line-height: 1.6; background: #fff; border: 1px solid #cbd6e5; border-radius: 12px; padding: 18px }
+  dt { color: #455671 }
+  dd { margin: 0 0 1rem }
+  @media (max-width: 640px) { .layout { grid-template-columns: 1fr } }
+</style>
+<main>
+  <h1>Репетиция роя</h1>
+  <p id="mode">Симуляция · ожидание телеметрии</p>
+  <div class="layout">
+    <svg id="map" viewBox="0 0 360 360" role="img" aria-label="Полётная сетка 4 на 4"></svg>
+    <dl>
+      <dt>Этап</dt><dd id="phase">—</dd>
+      <dt>Стартовая метка и фигура</dt><dd id="figure">—</dd>
+      <dt>Состав цепочки</dt><dd id="chain">—</dd>
+      <dt>Дистанции в цепочке</dt><dd id="distances">—</dd>
+      <dt>Найденные яблоки</dt><dd id="apples">—</dd>
+    </dl>
+  </div>
+</main>
+<script>
+  const get = id => document.getElementById(id);
+  const put = (id, value) => get(id).textContent = value;
+  const xy = node => [45 + 90 * (node % 4), 45 + 90 * Math.floor(node / 4)];
+  const role = id => id === 0 ? 'Лидер' : 'Ведомый ' + id;
+  const droneColors = ['#fae585', '#7fe0de', '#f4a8d1'];
+  const appleColors = {'синий': '#5b9aff', 'зелёный': '#72d68c'};
+  const ns = 'http://www.w3.org/2000/svg';
+
+  function draw(tag, attributes, label) {
+    const element = document.createElementNS(ns, tag);
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+    if (label !== undefined) element.textContent = label;
+    get('map').append(element);
+  }
+
+  function render(state) {
+    if (!state.drones) return;
+    put('mode', 'Симуляция · ' + state.time_s.toLocaleString('ru-RU') + ' с по времени миссии');
+    put('phase', state.phase);
+    put('figure', state.marker === null ? '—' : 'ID ' + state.marker + ' · ' + state.figure);
+    put('chain', state.chain.map(role).join(' → ') || '—');
+    put('distances', state.distances_m.map((value, i) =>
+      role(state.chain[i]) + ' / ' + role(state.chain[i + 1]) + ' · ' +
+      value.toLocaleString('ru-RU', {maximumFractionDigits: 2}) + ' м').join(' | ') || '—');
+    put('apples', state.apples.map(a => a.color + ' · узел ' + a.node +
+      ' · ' + a.time_s.toLocaleString('ru-RU') + ' с').join(' | ') || '—');
+    get('map').replaceChildren();
+    for (let n = 0; n < 16; n++) {
+      const [x,y] = xy(n);
+      draw('rect', {x:x-45,y:y-45,width:90,height:90,fill:'none',stroke:'#cbd6e5'});
+      draw('text', {x:x-35,y:y-27,fill:'#455671','font-size':13}, n);
+    }
+    draw('polyline', {points:state.trail.map(node => xy(node).join(',')).join(' '),
+      stroke:'#1259af','stroke-width':3,fill:'none'});
+    for (const apple of state.apples) {
+      const [x,y] = xy(apple.node);
+      draw('rect', {x:x+19,y:y-26,width:13,height:13,rx:3,fill:appleColors[apple.color]});
+    }
+    for (const drone of state.drones) {
+      const [x,y] = xy(drone.node);
+      const offset = (drone.id - 1) * 13;
+      draw('circle', {cx:x+offset,cy:y,r:12,fill:droneColors[drone.id],opacity:drone.height_m ? 1 : .55});
+      draw('text', {x:x+offset,y:y+4,'text-anchor':'middle',fill:'#10191e','font-size':12}, drone.id);
+    }
+  }
+
+  async function poll() {
+    try {
+      const response = await fetch('/state', {cache:'no-store'});
+      if (!response.ok) throw Error(response.status);
+      render(await response.json());
+    } catch {
+      put('mode', 'Симуляция · телеметрия недоступна');
+    }
+    setTimeout(poll, 250);
+  }
+  poll();
+</script>
+</html>

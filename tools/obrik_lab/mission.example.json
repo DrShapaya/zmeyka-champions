@@ -1,0 +1,30 @@
+{
+  "area": {"min_ne_m": [-1.6, -1.2], "max_ne_m": [1.6, 1.2]},
+  "altitude_m": 1.8,
+  "box_height_m": 0.16,
+  "box_merge_radius_m": 0.28,
+  "marker_max_offset_m": 0.55,
+  "coverage_overlap": 0.30,
+  "search_passes": 2,
+  "search_timeout_s": 180,
+  "expected_boxes": 3,
+  "markers": {"0": [-1.15, -0.75], "7": [0.05, 0.75], "12": [1.10, -0.70]},
+  "camera": {
+    "index": 0,
+    "size_px": [640, 480],
+    "matrix": [[480, 0, 320], [0, 480, 240], [0, 0, 1]],
+    "distortion": [0, 0, 0, 0, 0],
+    "aruco_dictionary": "DICT_4X4_50",
+    "blue_min_area_px": 120
+  },
+  "px4": {
+    "mavlink_address": "udpin://127.0.0.1:14540",
+    "min_battery_percent": 30,
+    "waypoint_timeout_s": 15,
+    "landing_timeout_s": 45
+  },
+  "simulation": {
+    "blue_boxes_ne_m": [[-1.42, 0.9], [0.45, -0.25], [1.3, 0.85]],
+    "orange_boxes_ne_m": [[-0.8, 0.7]]
+  }
+}

@@ -2,5 +2,10 @@
   "name": "obrik-mission-panel",
   "private": true,
   "type": "module",
-  "scripts": { "start": "node server.mjs", "start:competition": "node server.mjs --competition", "test": "node --test" }
+  "scripts": {
+    "start": "node server.mjs",
+    "start:competition": "node server.mjs --competition",
+    "test": "node --test",
+    "start:camera": "python tools/obrik_lab/camera_dashboard.py"
+  }
 }

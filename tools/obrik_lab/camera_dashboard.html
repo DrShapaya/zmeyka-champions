@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Змейка · Видеопост</title>
+<style>
+:root { color-scheme:light; --page:#f0f3f8; --paper:#fff; --ink:#142238; --muted:#455671; --line:#cbd6e5; --accent:#1259af; font:16px/1.5 "Segoe UI",system-ui,sans-serif }
+* { box-sizing:border-box }
+body { margin:0; color:var(--ink); background:var(--page) }
+main { width:min(1280px,100%); margin:auto; padding:24px clamp(14px,4vw,48px) 40px }
+header { display:flex; justify-content:space-between; align-items:end; gap:18px; margin-bottom:22px; border-bottom:3px solid var(--ink); padding-bottom:16px }
+.back { color:var(--accent); font-size:.875rem; font-weight:650 }
+h1 { margin:3px 0 0; font-size:clamp(28px,4vw,46px); line-height:1.13 }
+h2 { font-size:1.125rem; margin:0 0 16px }
+.layout { display:grid; grid-template-columns:minmax(0,1.8fr) minmax(290px,1fr); gap:22px; align-items:start }
+.stage,.settings,.tile { border:1px solid var(--line); background:var(--paper); border-radius:10px }
+.stage { overflow:hidden }
+.stage-head,.legend { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 16px; font-size:.875rem }
+.video { aspect-ratio:4/3; max-height:610px; position:relative; display:grid; place-items:center; background:#0f1b30; color:#d5dded }
+.video img { position:absolute; width:100%; height:100%; object-fit:contain; background:#0f1b30 }
+.placeholder { text-align:center; padding:16px }
+.key { display:inline-block; width:12px; height:12px; margin-right:6px; border:2px solid currentColor }
+.blue { color:#1259af } .mint { color:#087151 }
+.telemetry { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px }
+.tile { display:grid; padding:14px 16px; grid-template-columns:1fr auto; gap:4px 8px; align-items:center }
+.tile strong { font-size:1.55rem; font-variant-numeric:tabular-nums }
+.tile small { grid-column:1/-1; color:var(--muted); overflow-wrap:anywhere }
+.settings { padding:18px; border-top:3px solid var(--accent) }
+.sidebar,.fields { display:grid; gap:14px }
+[hidden] { display:none !important }
+label { display:grid; gap:5px; font-size:.875rem; color:var(--muted) }
+input,select,button { width:100%; min-width:0; border:1px solid #aebdd0; border-radius:6px; padding:9px; background:#fff; font:inherit; color:var(--ink) }
+.pair { display:grid; grid-template-columns:minmax(0,1fr) 80px; gap:8px }
+.buttons { display:grid; grid-template-columns:1fr auto; gap:8px; margin-top:16px }
+button { cursor:pointer; font-weight:650 }
+button.primary { color:#fff; background:var(--accent); border-color:var(--accent) }
+button:disabled { opacity:.5; cursor:default }
+:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+.status { padding:6px 9px; border:1px solid var(--line); border-radius:6px; color:var(--muted); font-size:.875rem; overflow-wrap:anywhere }
+.status[data-stage=running] { color:#087151 }
+.status[data-stage=error], #error,.landing { color:#a02623 }
+#error,#flight-status { margin:10px 0 0; font-size:.875rem }
+.check { display:flex; align-items:center; gap:8px }
+.check input { width:17px; height:17px; margin:0; accent-color:var(--accent) }
+.help { margin:0; color:var(--muted); font-size:.875rem }
+.route-grid { position:relative; isolation:isolate; display:grid; grid-template:repeat(4,1fr)/repeat(4,1fr); aspect-ratio:1; border:1px solid var(--line); border-radius:8px; background:#e9f0fa }
+.route-grid svg { position:absolute; inset:0; width:100%; height:100%; z-index:-1; pointer-events:none }
+.route-node { display:grid; place-items:center; padding:0; border:0; background:transparent }
+.route-node span { display:grid; place-items:center; width:32px; height:32px; border:1px solid #94a8c3; border-radius:8px; background:#fff }
+.route-node[data-on-route="true"] span { background:#cfe2fa; border-color:var(--accent) }
+.route-node[data-first="true"] span { background:var(--accent); border-color:var(--accent); color:#fff }
+.route-node:disabled { opacity:1 }
+.route-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin:7px 0 }
+.route-actions button { padding:7px 3px; font-size:.8125rem }
+.marker-position { font-weight:650; color:var(--ink) }
+@media(max-width:780px) { .layout { grid-template-columns:1fr } header { align-items:start; flex-direction:column } }
+@media(max-width:430px) { .telemetry { grid-template-columns:1fr } }
+</style>
+<main>
+  <header>
+    <div><a class="back" href="http://127.0.0.1:4173/?live#vision-lab">← Стенд «Змейка»</a><h1>Видеопост Обрика</h1></div>
+    <span class="status" id="status" role="status">Готово к запуску</span>
+  </header>
+  <div class="layout">
+    <section aria-label="Видео и результаты">
+      <div class="stage">
+        <div class="stage-head"><strong id="source-name">Видеопоток</strong><span id="resolution">—</span></div>
+        <div class="video">
+          <div class="placeholder" id="placeholder">Запустите детекцию, чтобы увидеть кадр</div>
+          <img id="frame" hidden alt="Кадр камеры с выделенными синими коробками">
+        </div>
+        <div class="legend"><span><i class="key blue"></i>Синие коробки</span></div>
+      </div>
+      <div class="telemetry">
+        <div class="tile"><span>Коробки в кадре</span><strong class="blue" id="box-count">—</strong><small id="box-list">Синие объекты</small></div>
+        <div class="tile">
+          <span>Метки ArUco</span><strong class="mint" id="tag-count">—</strong>
+          <small id="tag-list">ID в текущем кадре</small>
+          <small><span class="marker-position">Координаты дрона</span> <span id="drone-position">—</span></small>
+          <small id="position-marker" hidden></small>
+        </div>
+      </div>
+    </section>
+    <aside class="sidebar">
+      <section class="settings" id="flight-panel" hidden>
+        <h2>Полёт одного дрона</h2>
+        <form id="flight-form">
+          <div class="fields">
+            <label>Высота над стартом, м<input id="flight-height" name="height" type="number" min="0.3" max="4" step="0.1" value="1" required></label>
+            <label>Сколько синих коробок найти<input id="expected-boxes" name="expected_boxes" type="number" min="0" step="1" placeholder="Пусто — полный облёт"></label>
+            <p class="help">0 — сразу к фигуре</p>
+            <label class="check" id="after-sweep-field"><input type="checkbox" id="after-sweep">Выполнить фигуру после полного облёта</label>
+            <label>Фигура<select name="figure" id="figure"><option value="square">Квадрат</option><option value="rectangle">Прямоугольник</option><option value="trapezoid">Трапеция</option><option value="diamond">Ромб</option><option value="custom">Своя фигура</option></select></label>
+            <div class="route-grid" id="route-grid" aria-label="Сетка меток ArUco">
+              <svg viewBox="0 0 4 4" aria-hidden="true"><polyline id="route-line" fill="none" stroke="#1259af" stroke-width=".08" stroke-linecap="round" stroke-linejoin="round"></polyline></svg>
+            </div>
+            <div id="route-editor" hidden>
+              <p class="help" id="route-hint" aria-live="polite">Нажимай метки по порядку, затем замкни маршрут.</p>
+              <div class="route-actions">
+                <button type="button" id="route-undo">Назад</button>
+                <button type="button" id="route-clear">Очистить</button>
+                <button type="button" id="route-close">Замкнуть</button>
+              </div>
+            </div>
+          </div>
+          <div class="buttons">
+            <button type="submit" class="primary" id="flight-start">Запустить полёт</button>
+            <button type="button" class="landing" id="flight-land" disabled>Посадка</button>
+          </div>
+          <p id="flight-status" class="status" role="status">Полёт не запущен</p>
+        </form>
+      </section>
+      <section class="settings">
+      <h2>Подключение</h2>
+      <form id="settings">
+        <div class="fields">
+          <label>Источник видео<select id="source" name="source"><option value="ssh" selected>Камера дрона по SSH</option><option value="demo">Демо</option><option value="local">Камера компьютера</option></select></label>
+          <div class="fields" id="ssh" hidden>
+            <div class="pair">
+              <label>SSH-хост<input id="host" name="host" spellcheck="false"></label>
+              <label>Порт<input id="port" name="port" type="number" min="1" max="65535" value="22"></label>
+            </div>
+            <label>Пользователь<input id="username" name="username" value="sverk" autocomplete="username"></label>
+            <label>Пароль<input id="password" name="password" type="password" autocomplete="off" placeholder="Пароль или SSH-ключ"></label>
+          </div>
+          <label id="camera-field" hidden>Индекс камеры<input id="camera-index" name="camera" type="number" min="0" max="64" value="8"></label>
+        </div>
+        <div class="buttons"><button class="primary" id="start" type="submit">Запустить детекцию</button><button type="button" id="stop" disabled>Стоп</button></div>
+        <p id="error" role="alert" hidden></p>
+      </form>
+      </section>
+    </aside>
+  </div>
+</main>
+<script>
+  const el = id => document.getElementById(id);
+  const form = el('settings'), source = el('source');
+  const sourceNames = {demo:'Демонстрационная камера', ssh:'Камера дрона по SSH', local:'Камера компьютера'};
+  let lastFrame, busy = false, stage = 'idle';
+  let droneDefaults;
+  const flightForm = el('flight-form');
+  let flight = {stage:'idle', active:false}, flightBusy = false, flightError = '';
+  const markerButtons = [];
+  let customRoute = [], routeWarning = '';
+  try {
+    const savedRoute = JSON.parse(localStorage.getItem('drone-custom-route') || '[]');
+    if (Array.isArray(savedRoute) && savedRoute.every(id => Number.isInteger(id) && id >= 0 && id < 16)) {
+      customRoute = savedRoute;
+    }
+  } catch {}
+
+  const gridRow = id => Math.floor(id / 4);
+  const gridCol = id => id % 4;
+  const isCustom = () => el('figure').value === 'custom';
+  const fullSweep = () => el('expected-boxes').value === '' && !el('expected-boxes').validity.badInput;
+  const needsFigure = () => !fullSweep() || el('after-sweep').checked;
+  const isClosed = () => customRoute.length >= 4 && customRoute[0] === customRoute.at(-1) &&
+    new Set(customRoute).size >= 3;
+
+  function segment(from, to) {
+    const dr = gridRow(to) - gridRow(from), dc = gridCol(to) - gridCol(from);
+    if (dr && dc && Math.abs(dr) !== Math.abs(dc)) return null;
+    return Array.from({length:Math.max(Math.abs(dr), Math.abs(dc))},
+      (_, i) => (gridRow(from) + Math.sign(dr) * (i + 1)) * 4 + gridCol(from) + Math.sign(dc) * (i + 1));
+  }
+  function addMarker(id) {
+    routeWarning = '';
+    const previous = customRoute.at(-1);
+    if (id === previous) return;
+    if (customRoute.length && segment(previous, id) === null) {
+      routeWarning = 'Выбери метку в том же ряду, столбце или по диагонали.';
+    } else if (customRoute.length && id === customRoute[0] && new Set(customRoute).size < 3) {
+      routeWarning = 'Для замыкания нужны хотя бы три разные метки.';
+    } else {
+      customRoute.push(id);
+    }
+    updateRoute();
+  }
+  for (let id=15; id>=0; id--) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'route-node';
+    button.setAttribute('aria-label', 'Метка ' + id);
+    const number = document.createElement('span');
+    number.textContent = id;
+    button.append(number);
+    button.onclick = () => addMarker(id);
+    markerButtons[id] = button;
+    el('route-grid').append(button);
+  }
+  function renderRoute() {
+    const custom = isCustom();
+    el('route-editor').hidden = !custom;
+    const route = custom ? customRoute : droneDefaults?.figures?.[el('figure').value] || [];
+    const visited = new Set(route);
+    for (let i=1; i<route.length; i++) {
+      for (const id of segment(route[i-1], route[i]) || []) visited.add(id);
+    }
+    el('route-line').setAttribute('points', route.map(id => (3.5-gridCol(id)) + ',' + (3.5-gridRow(id))).join(' '));
+    for (const [id, button] of markerButtons.entries()) {
+      button.dataset.onRoute = visited.has(id);
+      button.dataset.first = route[0] === id;
+    }
+    el('route-hint').textContent = routeWarning ||
+      (isClosed() ? 'Маршрут замкнут: ' + route.join(' → ') : 'Нажимай метки по порядку, затем замкни маршрут.');
+    flightControls();
+  }
+  function updateRoute() {
+    try { localStorage.setItem('drone-custom-route', JSON.stringify(customRoute)); } catch {}
+    renderRoute();
+  }
+  el('route-undo').onclick = () => { customRoute.pop(); routeWarning = ''; updateRoute(); };
+  el('route-clear').onclick = () => { customRoute = []; routeWarning = ''; updateRoute(); };
+  el('route-close').onclick = () => addMarker(customRoute[0]);
+  el('figure').onchange = () => { routeWarning = ''; renderRoute(); };
+  el('expected-boxes').oninput = flightControls;
+  el('after-sweep').onchange = flightControls;
+
+  function flightControls() {
+    const locked = flightBusy || flight.active;
+    const closed = isClosed();
+    el('after-sweep-field').hidden = !fullSweep();
+    el('flight-start').disabled = !droneDefaults?.flight_enabled || locked || (isCustom() && needsFigure() && !closed);
+    el('flight-land').disabled = flightBusy || !flight.active ||
+      ['stopping', 'landing', 'done', 'error'].includes(flight.stage);
+    el('figure').disabled = el('flight-height').disabled = el('expected-boxes').disabled = el('after-sweep').disabled = locked;
+    for (const button of markerButtons) button.disabled = locked || !isCustom() || closed;
+    el('route-undo').disabled = el('route-clear').disabled = locked || customRoute.length === 0;
+    el('route-close').disabled = locked || closed || new Set(customRoute).size < 3;
+    const message = flightError || flight.message || 'Полёт не запущен';
+    const showCount = (flight.expected_boxes === null || flight.expected_boxes > 0) &&
+      !message.includes('уникальные коробки');
+    const total = flight.expected_boxes > 0 ? '/' + flight.expected_boxes : '';
+    el('flight-status').textContent = showCount ? message + ' · уникальные коробки ' + flight.boxes_found + total : message;
+    el('flight-status').dataset.stage = flightError ? 'error' : flight.stage;
+  }
+  async function sendFlight(path, data) {
+    flightBusy = true;
+    flightError = '';
+    flightControls();
+    try {
+      const response = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error);
+      flight = path === '/flight/start' ?
+        {stage:'connecting', active:true, message:'Подключение к дрону'} :
+        {stage:'stopping', active:true, message:'Запрошена посадка'};
+    } catch (problem) {
+      flightError = problem.message;
+    } finally {
+      flightBusy = false;
+      flightControls();
+    }
+  }
+  flightForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!droneDefaults?.flight_enabled || !confirm('Подтвердите, что полётная зона свободна и пилот держит пульт.')) return;
+    const inputs = Object.fromEntries(new FormData(flightForm));
+    inputs.after_sweep = fullSweep() && el('after-sweep').checked;
+    if (isCustom() && needsFigure()) inputs.route = customRoute;
+    sendFlight('/flight/start', inputs);
+  });
+  el('flight-land').onclick = () => sendFlight('/flight/land', {});
+
+  function controls() {
+    const active = ['running', 'connecting', 'stopping'].includes(stage);
+    el('start').disabled = active || busy;
+    el('stop').disabled = busy || !active || stage === 'stopping';
+    for (const input of form.querySelectorAll('input,select')) input.disabled = active || busy;
+  }
+  function sourceFields() {
+    el('ssh').hidden = source.value !== 'ssh';
+    el('camera-field').hidden = source.value === 'demo';
+    el('host').required = el('username').required = source.value === 'ssh';
+  }
+  function showPasswordHint() {
+    const saved = droneDefaults?.password_saved && el('host').value.trim() === droneDefaults.host &&
+      Number(el('port').value) === droneDefaults.port && el('username').value.trim() === droneDefaults.username;
+    el('password').placeholder = saved ? 'Сохранён в Windows' : 'Пароль или SSH-ключ';
+  }
+  function error(message = '') {
+    el('error').textContent = message;
+    el('error').hidden = !message;
+  }
+  async function send(path, data) {
+    busy = true;
+    controls();
+    error();
+    try {
+      const response = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error);
+      stage = path === '/start' ? 'connecting' : 'stopping';
+    } catch (problem) {
+      error(problem.message);
+    } finally {
+      busy = false;
+      controls();
+    }
+  }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const options = Object.fromEntries(new FormData(form));
+    if (options.source !== 'ssh') delete options.password;
+    el('password').value = '';
+    send('/start', options);
+  });
+  el('stop').onclick = () => send('/stop', {});
+  source.onchange = () => {
+    el('camera-index').value = source.value === 'ssh' ? droneDefaults?.camera ?? 8 : 0;
+    sourceFields();
+  };
+  sourceFields();
+  for (const id of ['host', 'port', 'username']) el(id).addEventListener('input', showPasswordHint);
+  fetch('/defaults', {cache:'no-store'}).then(response => response.ok ? response.json() : null)
+    .then(config => {
+      droneDefaults = config;
+      el('flight-panel').hidden = !config?.flight_enabled;
+      if (config) {
+        for (const id of ['host', 'port', 'username']) {
+          const field = el(id);
+          if (field.value === field.defaultValue) field.value = config[id];
+        }
+      }
+      showPasswordHint();
+      renderRoute();
+    }).catch(() => {});
+  renderRoute();
+
+  function render(state) {
+    stage = state.stage;
+    if (state.flight) flight = state.flight;
+    flightControls();
+    const live = stage === 'running';
+    el('status').textContent = state.message;
+    el('status').dataset.stage = stage;
+    el('source-name').textContent = sourceNames[state.source] || 'Видеопоток';
+    el('resolution').textContent = live ? state.resolution.join(' × ') : '—';
+    el('box-count').textContent = live ? state.boxes.length : '—';
+    el('box-list').textContent = live && state.boxes.length ?
+      state.boxes.map(([x,y]) => '(' + x + ', ' + y + ')').join(' · ') : 'В текущем кадре';
+    const telemetry = state.source === 'ssh' && (live || stage === 'connecting');
+    el('tag-count').textContent = telemetry ? state.tags.length : '—';
+    el('tag-list').textContent = state.tags.length ? 'ID ' + state.tags.join(' · ') :
+      telemetry ? 'Бортовой детектор не передал метки' : 'Метки передаёт бортовой детектор по SSH';
+    const position = telemetry ? state.position : null;
+    const coordinate = value => value.toLocaleString('ru-RU', {maximumFractionDigits: 3});
+    el('drone-position').textContent = position ?
+      'X ' + coordinate(position.x) + ' м · Y ' + coordinate(position.y) + ' м · Z ' + coordinate(position.z) + ' м' : '—';
+    const marker = el('position-marker');
+    marker.hidden = !telemetry;
+    marker.textContent = position ? 'Бортовая телеметрия · ' + position.frame :
+      state.localization === false ? 'Ожидание привязки к карте ArUco' :
+      'Бортовая позиция пока недоступна';
+    if (live && state.frame !== lastFrame) {
+      el('frame').src = '/frame.jpg?frame=' + state.frame;
+      lastFrame = state.frame;
+    }
+    el('frame').hidden = !live;
+    el('placeholder').hidden = live;
+    controls();
+  }
+  async function poll() {
+    try {
+      const response = await fetch('/state', {cache:'no-store'});
+      if (!response.ok) throw Error();
+      render(await response.json());
+    } catch {
+      el('status').textContent = 'Локальный сервер недоступен';
+    } finally {
+      setTimeout(poll, 180);
+    }
+  }
+  poll();
+</script>
+</html>

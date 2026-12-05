@@ -409,7 +409,9 @@ function renderControls() {
 
 function renderMode() {
   const demo = mode === 'demo';
-  realFlight?.setEnabled(!demo && !competition && !document.body.classList.contains('judge-view'));
+  const showStandControls = !demo && !competition && !document.body.classList.contains('judge-view');
+  realFlight?.setEnabled(showStandControls);
+  ui['camera-lab-link'].hidden = !showStandControls;
   ui['demo-mode'].setAttribute('aria-pressed', demo);
   ui['live-mode'].setAttribute('aria-pressed', !demo);
   ui['mode-note'].textContent = demo ? 'Учебный полигон · лидер №31' : 'Команда «Чемпионы» · Обрик №31';
@@ -1064,7 +1066,9 @@ function setJudgeView(enabled) {
   ui['judge-view'].setAttribute('aria-pressed', enabled);
   ui['judge-view'].textContent = enabled ? 'Вернуть стенд' : 'Экран эксперта';
   ui['solo-controls'].hidden = enabled || competition || mode !== 'live';
-  realFlight?.setEnabled(!enabled && !competition && mode === 'live');
+  const showStandControls = !enabled && !competition && mode === 'live';
+  realFlight?.setEnabled(showStandControls);
+  ui['camera-lab-link'].hidden = !showStandControls;
   if (mode === 'live') {
     ui['fleet-note'].textContent = enabled ? 'Актуальные координаты с борта' : 'ROS, полётный контроллер и питание';
     renderFleet();
